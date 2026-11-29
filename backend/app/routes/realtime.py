@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.config import get_settings
 from app.schemas import (ToolCallRequest, RealtimeSessionRequest,
-                         RealtimeSessionResponse, RealtimeTurnRequest)
+                         RealtimeSessionResponse, RealtimeTranscriptRequest)
 from app.agent.tools import TOOLS, TOOL_SPECS, ToolError, ToolUnavailable
 from app.agent.graph import SYSTEM_PROMPT
 from app.rag.store import get_store
@@ -48,6 +48,15 @@ _SEARCH_SPEC = {
 }
 VOICE_TOOLS = [_SEARCH_SPEC] + [{"type": "function", **t} for t in TOOL_SPECS]
 
+# Domain hint for the speech-to-text decoder. Short on purpose: a long prompt biases
+# the transcript toward the prompt's own wording.
+TRANSCRIBE_PROMPT = (
+    "Customer support call. The caller may spell out an email address letter by letter, "
+    "e.g. 'ben at brightlabs dot io', 'ava at acme dot com', 'cleo at fringe dot dev'. "
+    "They may read a four-digit verification token such as 1190 or 4821, and dollar "
+    "amounts such as $40. Transcribe emails in standard form like ben@brightlabs.io."
+)
+
 VOICE_STYLE = """
 
 You are SPEAKING OUT LOUD on a phone-style call. Therefore:
@@ -55,6 +64,9 @@ You are SPEAKING OUT LOUD on a phone-style call. Therefore:
 - Say numbers and money the way a person speaks them ("forty dollars", "R F eight one seven").
 - Read a confirmation code back slowly, character by character.
 - If the customer interrupts, stop immediately and listen. Never talk over them.
+- Speech-to-text garbles spelled-out emails. If verify_identity reports no such
+  account, do NOT dead-end: read back what you heard, ask them to repeat just the part
+  before the @, and try again. Only escalate after two failed attempts.
 - While a tool is running, say a brief filler like "one moment" rather than going silent.
 - You still MUST call search_support_policies before answering a policy question, and
   verify_identity before any account action. Voice is not an excuse to skip grounding."""
@@ -93,7 +105,15 @@ async def realtime_session(req: RealtimeSessionRequest):
             "instructions": instructions,
             "audio": {
                 "input": {
-                    "transcription": {"model": settings.realtime_transcribe_model},
+                    "transcription": {
+                        "model": settings.realtime_transcribe_model,
+                        # Pin the language: auto-detect mis-fires on spelled-out
+                        # emails and turned one into Punjabi script during testing.
+                        "language": settings.realtime_transcribe_language,
+                        # Bias the decoder toward the strings customers actually
+                        # spell out on a support call.
+                        "prompt": TRANSCRIBE_PROMPT,
+                    },
                     # Semantic VAD reads intonation to decide when the caller is really
                     # done, which beats a silence timer on a noisy line.
                     # interrupt_response=true is what makes barge-in work: new speech
@@ -174,13 +194,15 @@ async def run_tool(req: ToolCallRequest):
             "latency_ms": latency_ms}
 
 
-@router.post("/realtime/turn")
-async def record_turn(req: RealtimeTurnRequest):
-    """Write a completed voice turn into the shared session memory, so switching back
-    to chat continues the same conversation."""
-    if req.role not in ("user", "assistant"):
-        raise HTTPException(400, "role must be 'user' or 'assistant'")
-    text = req.text.strip()
-    if text:
-        await MEMORY.append(req.session_id, req.role, text)
-    return {"ok": True, "turns": len(await MEMORY.history(req.session_id))}
+@router.post("/realtime/transcript")
+async def sync_transcript(req: RealtimeTranscriptRequest):
+    """Sync the call's ordered transcript into shared session memory.
+
+    The client sends the WHOLE ordered transcript rather than one turn at a time.
+    That is deliberate: the Realtime API transcribes caller audio asynchronously, so
+    per-turn writes arrive out of order and scramble the conversation. The client is
+    the only party that knows the true order, so it owns it; this endpoint replaces
+    the current call's turns, making repeated syncs idempotent."""
+    turns = [{"role": t.role, "content": t.text} for t in req.turns]
+    total = await MEMORY.sync_voice(req.session_id, turns)
+    return {"ok": True, "voice_turns": len(turns), "session_turns": total}

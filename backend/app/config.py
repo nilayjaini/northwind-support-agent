@@ -18,7 +18,12 @@ class Settings(BaseSettings):
     # /v1/realtime/sessions endpoint are both retired.
     realtime_model: str = "gpt-realtime"
     realtime_voice: str = "alloy"
-    realtime_transcribe_model: str = "whisper-1"
+    # gpt-4o-transcribe beats whisper-1 on spelled-out strings (emails, codes).
+    realtime_transcribe_model: str = "gpt-4o-transcribe"
+    # Pinning the language is the fix for a real demo failure: an accented speaker
+    # spelling out an email ("b-e-n at brightlabs dot io") is phonetically ambiguous,
+    # and auto-detect transcribed it into Punjabi script. Support calls are English.
+    realtime_transcribe_language: str = "en"
 
     # --- Vector store (pgvector on Postgres/Supabase) ---
     # Empty => in-memory store (zero-setup local demo). Set it to ANY DSN and the

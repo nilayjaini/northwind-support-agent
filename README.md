@@ -79,6 +79,23 @@ bug that makes an agent feel like it ignored you:
 Semantic VAD (intonation-based) is used over a silence timer because a support caller
 pauses mid-sentence to read an account number, and a timer cuts them off.
 
+**Two voice bugs worth knowing about**, both found by actually making calls:
+
+1. **Transcription drifted out of English.** An accented speaker spelling out an email
+   ("b-e-n at brightlabs dot io") is phonetically ambiguous, and auto-detect rendered
+   one turn in Punjabi script. Fixed by pinning `language: "en"`, moving to
+   `gpt-4o-transcribe`, and giving the decoder a short domain prompt naming the kinds
+   of strings callers spell out. The agent is also instructed to read a failed email
+   back and retry rather than dead-ending on "no such account".
+
+2. **The transcript arrived out of order.** Caller audio is transcribed
+   *asynchronously*, so `input_audio_transcription.completed` can land after the
+   assistant has already replied. Writing each turn as its event arrived put a closing
+   "thanks, bye" above the question that opened the call. The client owns true
+   conversation order (it reserves a slot on `conversation.item.added`) and syncs the
+   whole ordered transcript; the server replaces the call's turns, so repeated syncs
+   are idempotent. `tests/test_memory.py` pins it.
+
 **API migration note.** `/v1/realtime/sessions` and `gpt-4o-realtime-preview` are both
 retired — they return 404 / `model_not_found`. This targets the GA surface:
 `POST /v1/realtime/client_secrets` to mint, `POST /v1/realtime/calls` for the SDP
@@ -134,7 +151,7 @@ cd backend && DATABASE_URL='postgresql://...' python -m app.ingest
 ## Testing
 
 ```bash
-cd backend  && pytest -q      # 41 tests (36 offline + 5 pgvector integration)
+cd backend  && pytest -q      # 49 tests (44 offline + 5 pgvector integration)
 cd frontend && npm test       # 27 tests — SSE framing + turn reduction
 ```
 
@@ -279,8 +296,9 @@ backend/
     routes/              chat (SSE), realtime (voice token), observability
     main.py              FastAPI app
   kb/                    seed support policies (the RAG corpus)
-  tests/                 41 tests: chunking, tool guardrails, graph
-                         orchestration, resilience ladder, pgvector parity
+  tests/                 49 tests: chunking, tool guardrails, graph
+                         orchestration, resilience ladder, pgvector
+                         parity, chat/voice memory ordering
 frontend/
   lib/voice.ts           WebRTC Realtime client (barge-in, tools, metering)
   lib/useVoice.ts        React binding for the voice session

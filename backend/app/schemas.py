@@ -28,8 +28,13 @@ class RealtimeSessionResponse(BaseModel):
     seeded_turns: int = 0
 
 
-class RealtimeTurnRequest(BaseModel):
-    """A completed voice turn, written back into shared session memory."""
-    session_id: str
+class VoiceTurn(BaseModel):
     role: str
     text: str
+
+
+class RealtimeTranscriptRequest(BaseModel):
+    """The call's full ordered transcript. Sent whole rather than per turn, because
+    only the client knows the true conversation order (see routes/realtime.py)."""
+    session_id: str
+    turns: list[VoiceTurn] = []

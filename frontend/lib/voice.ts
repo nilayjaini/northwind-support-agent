@@ -70,9 +70,6 @@ export class VoiceSession {
   private ctx: AudioContext | null = null;
   private raf = 0;
   private closed = false;
-  /** Assistant item ids we've already written back to server memory (dedupe). */
-  private persisted = new Set<string>();
-
   constructor(
     private readonly sessionId: string,
     private readonly h: VoiceHandlers,
@@ -191,13 +188,48 @@ export class VoiceSession {
     if (stream) el.srcObject = stream; // re-attach: flushes the jitter buffer
   }
 
-  private async persistTurn(role: "user" | "assistant", text: string) {
-    if (!text.trim()) return;
-    await fetch(`${API_BASE}/realtime/turn`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: this.sessionId, role, text }),
-    }).catch(() => {});
+  /**
+   * Push the WHOLE ordered transcript to the backend.
+   *
+   * Not one turn at a time: the Realtime API transcribes caller audio asynchronously,
+   * so `input_audio_transcription.completed` can land after the assistant has already
+   * replied. Posting per turn therefore wrote them out of order — a closing
+   * "thanks, bye" ended up above the question that opened the call. This client is the
+   * only party that knows the real order, so it sends the full list and the server
+   * replaces the call's turns (idempotent).
+   */
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private scheduleSync(immediate = false) {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    const run = () => {
+      this.syncTimer = null;
+      const turns = this.order
+        .map((id) => this.items.get(id))
+        .filter((t): t is { role: "user" | "assistant"; text: string } => !!t && !!t.text.trim())
+        .map((t) => ({ role: t.role, text: t.text.trim() }));
+      if (!turns.length) return;
+      void fetch(`${API_BASE}/realtime/transcript`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: this.sessionId, turns }),
+      }).catch(() => {});
+    };
+    if (immediate) run();
+    else this.syncTimer = setTimeout(run, 400); // coalesce bursts of completions
+  }
+
+  /** Conversation order, as the server created the items — the source of truth. */
+  private order: string[] = [];
+  private items = new Map<string, { role: "user" | "assistant"; text: string }>();
+
+  private note(id: string, role: "user" | "assistant", text: string) {
+    if (!this.items.has(id)) {
+      this.items.set(id, { role, text });
+      this.order.push(id);
+    } else {
+      this.items.get(id)!.text = text;
+    }
   }
 
   /** Execute a tool the voice model asked for, through our shared backend registry. */
@@ -246,6 +278,14 @@ export class VoiceSession {
   }
 
   private onServerEvent(ev: Record<string, any>) {
+    // `conversation.item.added` arrives in true conversation order, before the
+    // (async) transcription for that item. Reserving the slot here is what keeps the
+    // synced transcript ordered even when transcripts complete out of order.
+    if (ev.type === "conversation.item.added" && ev.item?.id) {
+      const role = ev.item.role;
+      if (role === "user" || role === "assistant") this.note(ev.item.id, role, "");
+    }
+
     switch (ev.type) {
       // --- caller speech ---------------------------------------------------------
       case "input_audio_buffer.speech_started":
@@ -265,7 +305,8 @@ export class VoiceSession {
         this.h.onTranscript({
           id: ev.item_id, role: "user", text: ev.transcript ?? "", done: true,
         });
-        void this.persistTurn("user", ev.transcript ?? "");
+        this.note(ev.item_id, "user", ev.transcript ?? "");
+        this.scheduleSync();
         this.h.onStatus("thinking");
         break;
 
@@ -281,10 +322,8 @@ export class VoiceSession {
         this.h.onTranscript({
           id: ev.item_id, role: "assistant", text: ev.transcript ?? "", done: true,
         });
-        if (!this.persisted.has(ev.item_id)) {
-          this.persisted.add(ev.item_id);
-          void this.persistTurn("assistant", ev.transcript ?? "");
-        }
+        this.note(ev.item_id, "assistant", ev.transcript ?? "");
+        this.scheduleSync();
         break;
 
       // --- tools -----------------------------------------------------------------
@@ -310,6 +349,7 @@ export class VoiceSession {
 
   stop() {
     this.closed = true;
+    this.scheduleSync(true);   // flush before tearing down
     cancelAnimationFrame(this.raf);
     this.mic?.getTracks().forEach((t) => t.stop());
     this.dc?.close();
