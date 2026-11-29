@@ -6,12 +6,18 @@ import { Message } from "@/components/Message";
 import { StepTrail } from "@/components/StepTrail";
 import { Composer } from "@/components/Composer";
 import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
+import { VoicePanel } from "@/components/VoicePanel";
+import { useVoice } from "@/lib/useVoice";
 
 export default function Home() {
   const [sessionId] = useState(() =>
     typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
   );
-  const { messages, draft, live, isStreaming, error, send, stop, reset } = useChat(sessionId);
+  const { messages, draft, live, isStreaming, error, send, stop, reset, refreshHistory } =
+    useChat(sessionId);
+  // Voice and chat share one session id. When a call ends we pull the transcript back
+  // into the chat view, so the two interfaces are one conversation, not two.
+  const voice = useVoice(sessionId, refreshHistory);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [online, setOnline] = useState<boolean | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -55,11 +61,19 @@ export default function Home() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           <button
-            disabled
-            title="Live voice ships in the next build"
-            className="hidden items-center gap-1.5 rounded-lg border border-ink-700 px-2.5 py-1.5 text-xs text-ink-400 opacity-60 sm:flex"
+            onClick={voice.toggle}
+            disabled={isStreaming}
+            title={voice.active ? "End the voice call" : "Talk to the agent"}
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition disabled:opacity-40 ${
+              voice.active
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                : "border-ink-700 text-ink-300 hover:border-ink-500"
+            }`}
           >
-            🎙 Voice <span className="rounded bg-ink-700 px-1 text-[10px]">soon</span>
+            🎙 <span className="hidden sm:inline">{voice.active ? "End call" : "Voice"}</span>
+            {voice.active && (
+              <span className="inline-block h-1.5 w-1.5 animate-pulseDot rounded-full bg-emerald-400" />
+            )}
           </button>
 
           {isStreaming ? (
@@ -133,6 +147,12 @@ export default function Home() {
                 </div>
               )}
 
+              {voice.error && !voice.active && (
+                <div className="break-words rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
+                  {voice.error}
+                </div>
+              )}
+
               {error && !isStreaming && (
                 <div className="break-words rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
                   {error}
@@ -143,7 +163,21 @@ export default function Home() {
             </div>
           </main>
 
-          <Composer onSend={send} disabled={isStreaming} />
+          {voice.active ? (
+            <div className="shrink-0 border-t border-ink-700 bg-ink-900/80 px-4 py-3 backdrop-blur">
+              <VoicePanel
+                status={voice.status}
+                turns={voice.turns}
+                tools={voice.tools}
+                levels={voice.levels}
+                error={voice.error}
+                interruptions={voice.interruptions}
+                onStop={voice.stop}
+              />
+            </div>
+          ) : (
+            <Composer onSend={send} disabled={isStreaming} />
+          )}
         </div>
 
         <ObservabilityDrawer

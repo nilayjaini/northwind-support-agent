@@ -61,6 +61,15 @@ export async function fetchTraces(sessionId: string) {
   return res.json();
 }
 
+/** Server-side session memory, shared by chat and voice. */
+export async function fetchHistory(
+  sessionId: string,
+): Promise<{ history: { role: string; content: string }[] }> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/history`);
+  if (!res.ok) throw new Error(`history fetch failed: ${res.status}`);
+  return res.json();
+}
+
 export async function resetSession(sessionId: string) {
   await fetch(`${API_BASE}/sessions/${sessionId}/reset`, { method: "POST" });
 }

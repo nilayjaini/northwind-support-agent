@@ -14,8 +14,11 @@ class Settings(BaseSettings):
     chat_model: str = "gpt-4o-mini"
     anthropic_model: str = "claude-3-5-haiku-latest"
     embed_model: str = "text-embedding-3-small"
-    realtime_model: str = "gpt-4o-realtime-preview"
+    # GA Realtime API. The older gpt-4o-realtime-preview model and the
+    # /v1/realtime/sessions endpoint are both retired.
+    realtime_model: str = "gpt-realtime"
     realtime_voice: str = "alloy"
+    realtime_transcribe_model: str = "whisper-1"
 
     # --- Vector store (pgvector on Postgres/Supabase) ---
     # Empty => in-memory store (zero-setup local demo). Set it to ANY DSN and the

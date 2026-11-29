@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useRef, useState } from "react";
-import { streamChat, resetSession } from "./api";
+import { streamChat, resetSession, fetchHistory } from "./api";
 import { EMPTY_LIVE, TurnAccumulator, type LiveView } from "./turn";
 import type { ChatMessage, Trace } from "./types";
 
@@ -75,6 +75,34 @@ export function useChat(sessionId: string) {
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
+  /**
+   * Pull server-side session memory into the transcript. Called when a voice call
+   * ends: those turns were spoken, so the chat view has never seen them. Turns that
+   * already carry a trace are kept as-is so we don't discard their observability data.
+   */
+  const refreshHistory = useCallback(async () => {
+    try {
+      const { history } = await fetchHistory(sessionId);
+      setMessages((prev) => {
+        const merged: ChatMessage[] = [];
+        let cursor = 0;
+        for (const h of history) {
+          if (h.role !== "user" && h.role !== "assistant") continue;
+          const existing = prev[cursor];
+          if (existing && existing.role === h.role && existing.content === h.content) {
+            merged.push(existing); // keep the richer local copy (it has the trace)
+          } else {
+            merged.push({ role: h.role, content: h.content });
+          }
+          cursor++;
+        }
+        return merged;
+      });
+    } catch {
+      // Non-fatal: the chat transcript just stays as it was.
+    }
+  }, [sessionId]);
+
   const reset = useCallback(async () => {
     abortRef.current?.abort();
     setMessages([]);
@@ -84,5 +112,5 @@ export function useChat(sessionId: string) {
     await resetSession(sessionId).catch(() => {});
   }, [sessionId]);
 
-  return { messages, draft, live, isStreaming, error, send, stop, reset };
+  return { messages, draft, live, isStreaming, error, send, stop, reset, refreshHistory };
 }

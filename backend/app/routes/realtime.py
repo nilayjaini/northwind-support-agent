@@ -1,13 +1,19 @@
 """Realtime voice endpoints.
 
-/realtime/session mints a short-lived ephemeral token so the browser can open a WebRTC
-session to OpenAI Realtime directly — the real API key never leaves the server. The
-Realtime session is configured with the SAME tools as chat (plus a policy-search tool),
-so voice grounds and acts through the same backend logic.
+Design: the browser talks WebRTC directly to OpenAI Realtime, because routing audio
+through our own server would add a hop of latency to every packet for no benefit. The
+API key never leaves the backend — `/realtime/session` mints a short-lived ephemeral
+token (`ek_...`) instead.
 
-/agent/tool is the bridge: when the Realtime model calls a function in the browser, the
-client relays it here, we execute it against the shared registry (identical to chat),
-and the result goes back into the voice turn. One brain, two interfaces."""
+The voice session is configured with the SAME tool registry as chat (plus a policy
+search tool, since voice has no retrieve node in front of it), and is seeded with the
+chat transcript. `/agent/tool` executes tools against the shared registry and
+`/realtime/turn` writes voice turns back into the same session memory — so a
+conversation started by typing continues by talking and back. One brain, two
+interfaces.
+
+API note: this targets the GA Realtime API (`POST /v1/realtime/client_secrets`, model
+`gpt-realtime`). The older `/v1/realtime/sessions` endpoint now 404s."""
 from __future__ import annotations
 import time
 
@@ -15,73 +21,166 @@ import httpx
 from fastapi import APIRouter, HTTPException
 
 from app.config import get_settings
-from app.schemas import ToolCallRequest, RealtimeSessionResponse
+from app.schemas import (ToolCallRequest, RealtimeSessionRequest,
+                         RealtimeSessionResponse, RealtimeTurnRequest)
 from app.agent.tools import TOOLS, TOOL_SPECS, ToolError, ToolUnavailable
 from app.agent.graph import SYSTEM_PROMPT
 from app.rag.store import get_store
 from app.memory import MEMORY
+from app.observability import TRACES
 
 settings = get_settings()
 router = APIRouter(tags=["realtime"])
 
-# Realtime wants flat function specs ({type, name, description, parameters}); chat uses
-# the nested Chat Completions shape. Same capabilities, two serializations.
+CLIENT_SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets"
+
+# Realtime wants flat function specs ({type, name, description, parameters}); Chat
+# Completions nests them under "function". Same capabilities, two serialisations.
 _SEARCH_SPEC = {
-    "type": "function", "name": "search_support_policies",
-    "description": "Search Northwind support policies to ground an answer. Call this before answering any policy question.",
-    "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+    "type": "function",
+    "name": "search_support_policies",
+    "description": ("Search Northwind's support policies to ground an answer. Call this "
+                    "BEFORE answering any policy question. If the top score is below the "
+                    "grounding threshold, say you don't know and escalate."),
+    "parameters": {"type": "object",
+                   "properties": {"query": {"type": "string"}},
                    "required": ["query"]},
 }
-_VOICE_TOOLS = [_SEARCH_SPEC] + [{"type": "function", **t} for t in TOOL_SPECS]
+VOICE_TOOLS = [_SEARCH_SPEC] + [{"type": "function", **t} for t in TOOL_SPECS]
 
-VOICE_INSTRUCTIONS = (
-    SYSTEM_PROMPT
-    + "\n\nYou are speaking out loud. Keep answers short and natural. Always call "
-      "search_support_policies before answering a policy question, and verify_identity "
-      "before any account action. If the user interrupts, stop and listen."
-)
+VOICE_STYLE = """
+
+You are SPEAKING OUT LOUD on a phone-style call. Therefore:
+- Keep every reply to one or two short sentences. No lists, no markdown, no URLs.
+- Say numbers and money the way a person speaks them ("forty dollars", "R F eight one seven").
+- Read a confirmation code back slowly, character by character.
+- If the customer interrupts, stop immediately and listen. Never talk over them.
+- While a tool is running, say a brief filler like "one moment" rather than going silent.
+- You still MUST call search_support_policies before answering a policy question, and
+  verify_identity before any account action. Voice is not an excuse to skip grounding."""
+
+
+def _history_preamble(history: list[dict]) -> str:
+    """Seed the voice session with the typed conversation so the caller never has to
+    repeat themselves after toggling to voice."""
+    if not history:
+        return ""
+    lines = []
+    for turn in history[-8:]:
+        who = "Customer" if turn.get("role") == "user" else "You"
+        text = (turn.get("content") or "").strip().replace("\n", " ")
+        if text:
+            lines.append(f"{who}: {text[:300]}")
+    if not lines:
+        return ""
+    return ("\n\nThis call continues an existing chat conversation. Here is what was "
+            "already said — do not ask the customer to repeat it:\n" + "\n".join(lines))
 
 
 @router.post("/realtime/session", response_model=RealtimeSessionResponse)
-async def realtime_session():
+async def realtime_session(req: RealtimeSessionRequest):
+    """Mint an ephemeral client token for a browser WebRTC session."""
     if not settings.openai_api_key:
         raise HTTPException(503, "OPENAI_API_KEY not configured")
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.post(
-            "https://api.openai.com/v1/realtime/sessions",
-            headers={"Authorization": f"Bearer {settings.openai_api_key}",
-                     "Content-Type": "application/json"},
-            json={"model": settings.realtime_model, "voice": settings.realtime_voice,
-                  "modalities": ["audio", "text"], "instructions": VOICE_INSTRUCTIONS,
-                  "tools": _VOICE_TOOLS, "tool_choice": "auto",
-                  "input_audio_transcription": {"model": "whisper-1"}})
+
+    history = await MEMORY.history(req.session_id)
+    instructions = SYSTEM_PROMPT + VOICE_STYLE + _history_preamble(history)
+
+    body = {
+        "session": {
+            "type": "realtime",
+            "model": settings.realtime_model,
+            "instructions": instructions,
+            "audio": {
+                "input": {
+                    "transcription": {"model": settings.realtime_transcribe_model},
+                    # Semantic VAD reads intonation to decide when the caller is really
+                    # done, which beats a silence timer on a noisy line.
+                    # interrupt_response=true is what makes barge-in work: new speech
+                    # cancels the in-flight assistant response server-side.
+                    "turn_detection": {"type": "semantic_vad", "interrupt_response": True},
+                },
+                "output": {"voice": settings.realtime_voice},
+            },
+            "tools": VOICE_TOOLS,
+            "tool_choice": "auto",
+        }
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(
+                CLIENT_SECRETS_URL,
+                headers={"Authorization": f"Bearer {settings.openai_api_key}",
+                         "Content-Type": "application/json"},
+                json=body)
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Realtime session mint failed: {e}") from e
+
     if r.status_code >= 400:
-        raise HTTPException(502, f"Realtime session mint failed: {r.text}")
+        raise HTTPException(502, f"Realtime session mint failed ({r.status_code}): {r.text[:300]}")
+
     data = r.json()
     return RealtimeSessionResponse(
-        client_secret=data["client_secret"]["value"], model=settings.realtime_model,
-        voice=settings.realtime_voice, expires_at=data["client_secret"]["expires_at"])
+        client_secret=data["value"],
+        model=settings.realtime_model,
+        voice=settings.realtime_voice,
+        expires_at=data.get("expires_at", int(time.time()) + 60),
+        seeded_turns=len(history),
+    )
 
 
 @router.post("/agent/tool")
 async def run_tool(req: ToolCallRequest):
-    """Execute one tool for the voice client against the shared registry."""
+    """Execute one tool for the voice client against the SAME registry chat uses.
+
+    Errors are returned as data, never raised: the voice model needs a reply for every
+    function call or the conversation stalls mid-sentence."""
     started = time.perf_counter()
     try:
         if req.name == "search_support_policies":
             hits = await get_store().search(req.arguments.get("query", ""))
             max_score = hits[0]["score"] if hits else 0.0
-            result = {"citations": hits, "max_score": max_score,
-                      "grounded": max_score >= settings.confidence_threshold}
+            grounded = max_score >= settings.confidence_threshold
+            result = {
+                "citations": [{"source": h["source"], "score": round(h["score"], 4),
+                               "snippet": h["snippet"]} for h in hits],
+                "max_score": round(max_score, 4),
+                "grounded": grounded,
+                "guidance": ("Answer from these policies." if grounded else
+                             "NOT grounded — tell the customer you don't have a confident "
+                             "answer and are escalating to a human specialist."),
+            }
+            status, error = "ok", None
         elif req.name in TOOLS:
             out = await TOOLS[req.name](**req.arguments)
-            result = out.get("result", out)
+            result, status, error = out.get("result", out), "ok", None
         else:
-            raise HTTPException(400, f"Unknown tool '{req.name}'")
-        status, error = "ok", None
-    except ToolUnavailable as e:
-        result, status, error = None, "error", str(e)      # transient → client degrades
-    except ToolError as e:
+            result, status, error = {"error": f"unknown tool '{req.name}'"}, "error", f"unknown tool '{req.name}'"
+    except ToolUnavailable as e:                      # transient → model degrades aloud
+        result, status, error = {"error": str(e), "retryable": True}, "error", str(e)
+    except ToolError as e:                            # business rule → model explains it
         result, status, error = {"error": str(e)}, "error", str(e)
+    except TypeError as e:                            # model sent bad arguments
+        result, status, error = {"error": f"bad arguments: {e}"}, "error", f"bad arguments: {e}"
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    if req.session_id:
+        TRACES.record_tool(req.session_id, {
+            "name": req.name, "status": status, "args": req.arguments,
+            "result": result, "latency_ms": latency_ms, "error": error, "channel": "voice",
+        })
     return {"name": req.name, "status": status, "result": result, "error": error,
-            "latency_ms": int((time.perf_counter() - started) * 1000)}
+            "latency_ms": latency_ms}
+
+
+@router.post("/realtime/turn")
+async def record_turn(req: RealtimeTurnRequest):
+    """Write a completed voice turn into the shared session memory, so switching back
+    to chat continues the same conversation."""
+    if req.role not in ("user", "assistant"):
+        raise HTTPException(400, "role must be 'user' or 'assistant'")
+    text = req.text.strip()
+    if text:
+        await MEMORY.append(req.session_id, req.role, text)
+    return {"ok": True, "turns": len(await MEMORY.history(req.session_id))}

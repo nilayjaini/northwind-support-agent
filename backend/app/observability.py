@@ -15,6 +15,12 @@ class Traces:
         trace = {**trace, "ts": time.time()}
         self._by_session[session_id].append(trace)
 
+    def record_tool(self, session_id: str, event: dict) -> None:
+        """Record a standalone tool call (voice has no graph turn to attach it to)."""
+        self._by_session[session_id].append(
+            {"message": f"[voice] {event['name']}", "channel": "voice",
+             "tool_events": [event], "usage": {}, "ts": time.time()})
+
     def recent(self, session_id: str, limit: int = 20) -> list[dict]:
         return list(self._by_session[session_id])[-limit:]
 

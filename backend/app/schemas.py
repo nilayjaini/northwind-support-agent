@@ -13,6 +13,11 @@ class ToolCallRequest(BaseModel):
     registry the chat agent uses."""
     name: str
     arguments: dict = {}
+    session_id: str | None = Field(None, description="Attributes the call to a session trace.")
+
+
+class RealtimeSessionRequest(BaseModel):
+    session_id: str = Field(..., description="Same id as chat, so voice inherits the transcript.")
 
 
 class RealtimeSessionResponse(BaseModel):
@@ -20,3 +25,11 @@ class RealtimeSessionResponse(BaseModel):
     model: str
     voice: str
     expires_at: int
+    seeded_turns: int = 0
+
+
+class RealtimeTurnRequest(BaseModel):
+    """A completed voice turn, written back into shared session memory."""
+    session_id: str
+    role: str
+    text: str
