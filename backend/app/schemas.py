@@ -26,11 +26,42 @@ class RealtimeSessionResponse(BaseModel):
     voice: str
     expires_at: int
     seeded_turns: int = 0
+    # Returned so the drawer can show the voice session's prompt as a prompt trace,
+    # the same way chat turns surface theirs.
+    instructions_preview: str = ""
+    tools_offered: list[str] = []
 
 
 class VoiceTurn(BaseModel):
     role: str
     text: str
+
+
+class VoiceToolCall(BaseModel):
+    name: str
+    status: str = "ok"
+    args: dict = {}
+    result: object = None
+    latency_ms: int = 0
+    error: str | None = None
+
+
+class RealtimeTraceRequest(BaseModel):
+    """One completed voice turn, for the observability drawer. The client sends it
+    because only the client sees the Realtime data channel — the audio and the usage
+    block never pass through our server."""
+    session_id: str
+    user_text: str = ""
+    agent_text: str = ""
+    usage: dict = {}                      # verbatim response.done.usage
+    tools: list[VoiceToolCall] = []
+    citations: list[dict] = []
+    max_score: float = 0.0
+    grounded: bool = False
+    latency_ms: int = 0
+    interrupted: bool = False
+    instructions_preview: str = ""        # the voice session prompt (first turn only)
+    tools_offered: list[str] = []
 
 
 class RealtimeTranscriptRequest(BaseModel):

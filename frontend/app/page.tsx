@@ -30,7 +30,7 @@ export default function Home() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, draft, live]);
 
-  const turns = messages.filter((m) => m.trace).length;
+  const turns = messages.filter((m) => m.trace).length + voice.traces.length;
 
   return (
     // h-dvh (not h-screen) so mobile browser chrome doesn't clip the composer.
@@ -184,6 +184,7 @@ export default function Home() {
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
           messages={messages}
+          voiceTraces={voice.traces}
         />
       </div>
     </div>

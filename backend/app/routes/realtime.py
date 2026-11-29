@@ -22,9 +22,11 @@ from fastapi import APIRouter, HTTPException
 
 from app.config import get_settings
 from app.schemas import (ToolCallRequest, RealtimeSessionRequest,
-                         RealtimeSessionResponse, RealtimeTranscriptRequest)
+                         RealtimeSessionResponse, RealtimeTranscriptRequest,
+                         RealtimeTraceRequest)
 from app.agent.tools import TOOLS, TOOL_SPECS, ToolError, ToolUnavailable
 from app.agent.graph import SYSTEM_PROMPT
+from app.llm import estimate_realtime_cost
 from app.rag.store import get_store
 from app.memory import MEMORY
 from app.observability import TRACES
@@ -33,6 +35,8 @@ settings = get_settings()
 router = APIRouter(tags=["realtime"])
 
 CLIENT_SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets"
+# Bound what we echo back to the browser; the drawer shows a preview, not a blob.
+PROMPT_PREVIEW_CHARS = 2000
 
 # Realtime wants flat function specs ({type, name, description, parameters}); Chat
 # Completions nests them under "function". Same capabilities, two serialisations.
@@ -147,6 +151,8 @@ async def realtime_session(req: RealtimeSessionRequest):
         voice=settings.realtime_voice,
         expires_at=data.get("expires_at", int(time.time()) + 60),
         seeded_turns=len(history),
+        instructions_preview=instructions[:PROMPT_PREVIEW_CHARS],
+        tools_offered=[t["name"] for t in VOICE_TOOLS],
     )
 
 
@@ -184,14 +190,53 @@ async def run_tool(req: ToolCallRequest):
     except TypeError as e:                            # model sent bad arguments
         result, status, error = {"error": f"bad arguments: {e}"}, "error", f"bad arguments: {e}"
 
+    # The tool is NOT recorded here: the client bundles it into the turn trace it
+    # posts to /realtime/trace, so the drawer shows one entry per turn rather than
+    # the same call twice.
     latency_ms = int((time.perf_counter() - started) * 1000)
-    if req.session_id:
-        TRACES.record_tool(req.session_id, {
-            "name": req.name, "status": status, "args": req.arguments,
-            "result": result, "latency_ms": latency_ms, "error": error, "channel": "voice",
-        })
     return {"name": req.name, "status": status, "result": result, "error": error,
             "latency_ms": latency_ms}
+
+
+@router.post("/realtime/trace")
+async def record_voice_trace(req: RealtimeTraceRequest):
+    """Record one voice turn for the observability drawer.
+
+    Voice audio and the Realtime usage block never touch this server — the browser
+    peers directly with OpenAI — so the client reports them here. Cost is computed
+    server-side so there is exactly one pricing table for both chat and voice."""
+    priced = estimate_realtime_cost(settings.realtime_model, req.usage or {})
+    tools = [t.model_dump() for t in req.tools]
+    trace = {
+        "channel": "voice",
+        "message": req.user_text or "(spoken turn)",
+        "answer": req.agent_text,
+        "grounded": req.grounded,
+        "max_score": req.max_score,
+        "escalated": False,
+        "degraded": any(t["status"] == "error" for t in tools) or req.interrupted,
+        "degraded_reason": "caller interrupted — response cancelled" if req.interrupted else None,
+        "tool_events": tools,
+        "citations": req.citations,
+        "latency_ms": req.latency_ms,
+        "prompt_traces": ([{
+            "node": "voice", "model": settings.realtime_model, "provider": "openai",
+            "messages": [{"role": "system", "content": req.instructions_preview,
+                          "chars": str(len(req.instructions_preview))}],
+            "tools_offered": req.tools_offered,
+        }] if req.instructions_preview else []),
+        "usage": {
+            "prompt_tokens": (req.usage or {}).get("input_tokens", 0),
+            "completion_tokens": (req.usage or {}).get("output_tokens", 0),
+            "cost_usd": priced["cost_usd"],
+            "provider": "openai",
+            "model": settings.realtime_model,
+            "realtime_tokens": priced["tokens"],
+            "cost_breakdown": priced["breakdown"],
+        },
+    }
+    TRACES.record(req.session_id, trace)
+    return trace
 
 
 @router.post("/realtime/transcript")

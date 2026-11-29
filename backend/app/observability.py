@@ -15,12 +15,6 @@ class Traces:
         trace = {**trace, "ts": time.time()}
         self._by_session[session_id].append(trace)
 
-    def record_tool(self, session_id: str, event: dict) -> None:
-        """Record a standalone tool call (voice has no graph turn to attach it to)."""
-        self._by_session[session_id].append(
-            {"message": f"[voice] {event['name']}", "channel": "voice",
-             "tool_events": [event], "usage": {}, "ts": time.time()})
-
     def recent(self, session_id: str, limit: int = 20) -> list[dict]:
         return list(self._by_session[session_id])[-limit:]
 
@@ -31,6 +25,8 @@ class Traces:
             "prompt_tokens": sum(t.get("usage", {}).get("prompt_tokens", 0) for t in traces),
             "completion_tokens": sum(t.get("usage", {}).get("completion_tokens", 0) for t in traces),
             "cost_usd": round(sum(t.get("usage", {}).get("cost_usd", 0.0) for t in traces), 6),
+            "tool_calls": sum(len(t.get("tool_events", [])) for t in traces),
+            "voice_turns": sum(1 for t in traces if t.get("channel") == "voice"),
             "escalations": sum(1 for t in traces if t.get("escalated")),
             "degraded_turns": sum(1 for t in traces if t.get("degraded")),
         }

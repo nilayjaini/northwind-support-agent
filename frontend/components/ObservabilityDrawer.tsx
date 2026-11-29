@@ -151,6 +151,15 @@ function TraceCard({ trace, index }: { trace: Trace; index: number }) {
           <div className="flex flex-wrap gap-1.5">
             <span
               className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                trace.channel === "voice"
+                  ? "bg-sky-500/15 text-sky-300"
+                  : "bg-ink-700 text-ink-300"
+              }`}
+            >
+              {trace.channel === "voice" ? "🎙 voice" : "⌨ chat"}
+            </span>
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                 trace.grounded
                   ? "bg-emerald-500/15 text-emerald-300"
                   : "bg-amber-500/15 text-amber-300"
@@ -227,6 +236,39 @@ function TraceCard({ trace, index }: { trace: Trace; index: number }) {
                 {trace.usage.provider ?? "openai"}/{trace.usage.model ?? "—"}
               </div>
             </div>
+
+            {/* Realtime bills audio ~4x text output, so the split is the answer to
+                "why did that turn cost so much". */}
+            {trace.usage.realtime_tokens && (
+              <div className="mt-1.5 rounded border border-ink-700 bg-ink-800 p-2">
+                <div className="mb-1 font-mono text-[10px] uppercase text-ink-500">
+                  audio vs text
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[10px] text-ink-300">
+                  <div>audio in: {trace.usage.realtime_tokens.audio_in}</div>
+                  <div>audio out: {trace.usage.realtime_tokens.audio_out}</div>
+                  <div>text in: {trace.usage.realtime_tokens.text_in}</div>
+                  <div>text out: {trace.usage.realtime_tokens.text_out}</div>
+                  {trace.usage.realtime_tokens.cached_in > 0 && (
+                    <div className="col-span-2 text-emerald-300">
+                      cached in: {trace.usage.realtime_tokens.cached_in}
+                    </div>
+                  )}
+                </div>
+                {trace.usage.cost_breakdown && (
+                  <div className="mt-1.5 space-y-0.5 border-t border-ink-700 pt-1.5 font-mono text-[10px]">
+                    {Object.entries(trace.usage.cost_breakdown)
+                      .sort((a, b) => b[1] - a[1])
+                      .map(([k, v]) => (
+                        <div key={k} className="flex justify-between gap-2">
+                          <span className="text-ink-400">{k.replace(/_/g, " ")}</span>
+                          <span className="text-ink-300">${v.toFixed(6)}</span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
           </Section>
 
           {trace.degradedReason && (
@@ -244,12 +286,17 @@ export function ObservabilityDrawer({
   open,
   onClose,
   messages,
+  voiceTraces = [],
 }: {
   open: boolean;
   onClose: () => void;
   messages: ChatMessage[];
+  /** Voice turns are priced from the Realtime usage block in the browser, so they
+   *  arrive separately from chat traces — but render through the same path. */
+  voiceTraces?: Trace[];
 }) {
-  const traces = messages.filter((m) => m.trace).map((m) => m.trace!) as Trace[];
+  const chatTraces = messages.filter((m) => m.trace).map((m) => m.trace!) as Trace[];
+  const traces = [...chatTraces, ...voiceTraces];
   const totals = traces.reduce(
     (acc, t) => ({
       tokens: acc.tokens + t.usage.prompt_tokens + t.usage.completion_tokens,
@@ -257,8 +304,9 @@ export function ObservabilityDrawer({
       esc: acc.esc + (t.escalated ? 1 : 0),
       deg: acc.deg + (t.degraded ? 1 : 0),
       tools: acc.tools + t.tools.length,
+      voice: acc.voice + (t.channel === "voice" ? 1 : 0),
     }),
-    { tokens: 0, cost: 0, esc: 0, deg: 0, tools: 0 },
+    { tokens: 0, cost: 0, esc: 0, deg: 0, tools: 0, voice: 0 },
   );
 
   return (
@@ -288,6 +336,14 @@ export function ObservabilityDrawer({
           <Stat label="Tokens" value={totals.tokens.toLocaleString()} />
           <Stat label="Est. cost" value={`$${totals.cost.toFixed(5)}`} />
           <Stat label="Tool calls" value={String(totals.tools)} />
+          {totals.voice > 0 && (
+            <div className="col-span-2">
+              <Stat
+                label="Channels"
+                value={`${traces.length - totals.voice} chat · ${totals.voice} voice`}
+              />
+            </div>
+          )}
           {(totals.esc > 0 || totals.deg > 0) && (
             <div className="col-span-2">
               <Stat
@@ -302,8 +358,10 @@ export function ObservabilityDrawer({
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden px-3 pb-6">
           {traces.length === 0 ? (
             <p className="px-2 pt-8 text-center text-xs leading-relaxed text-ink-400">
-              Send a message to see prompt traces, tool calls, retrieved context, latency,
-              tokens and estimated cost — newest first.
+              Send a message or start a voice call to see prompt traces, tool calls,
+              retrieved context, latency, tokens and estimated cost — newest first.
+              Voice turns are priced from the Realtime usage block, with the audio/text
+              split broken out.
             </p>
           ) : (
             [...traces].reverse().map((t, i) => <TraceCard key={traces.length - i} trace={t} index={i} />)

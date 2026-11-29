@@ -30,9 +30,58 @@ _TRANSIENT_MARKERS = (
 )
 
 
+# Realtime bills audio and text at very different rates — audio output is ~4x text
+# output and ~16x text input — so a single blended number would be badly wrong. The
+# API returns the split in `response.done.usage`, and we price each part separately.
+# USD per 1M tokens. Keep in sync with openai.com/api/pricing.
+_REALTIME_PRICES = {
+    "gpt-realtime": {
+        "text_in": 4.00, "text_in_cached": 0.40,
+        "audio_in": 32.00, "audio_in_cached": 0.40,
+        "text_out": 16.00, "audio_out": 64.00,
+    },
+}
+
+
 def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     pin, pout = _PRICES.get(model, (0.0, 0.0))
     return (prompt_tokens * pin + completion_tokens * pout) / 1_000_000
+
+
+def estimate_realtime_cost(model: str, usage: dict) -> dict:
+    """Price one Realtime turn from the usage block the API returns.
+
+    Returns the cost plus the breakdown, because 'why did that cost so much' is the
+    first question anyone asks about a voice agent — and the answer is nearly always
+    audio output tokens."""
+    rates = _REALTIME_PRICES.get(model) or _REALTIME_PRICES["gpt-realtime"]
+    ind = usage.get("input_token_details") or {}
+    outd = usage.get("output_token_details") or {}
+    cached = ind.get("cached_tokens_details") or {}
+
+    cached_text = cached.get("text_tokens", 0)
+    cached_audio = cached.get("audio_tokens", 0)
+    # Uncached portions are billed at the full rate.
+    text_in = max(0, ind.get("text_tokens", 0) - cached_text)
+    audio_in = max(0, ind.get("audio_tokens", 0) - cached_audio)
+    text_out = outd.get("text_tokens", 0)
+    audio_out = outd.get("audio_tokens", 0)
+
+    parts = {
+        "text_in": text_in * rates["text_in"],
+        "text_in_cached": cached_text * rates["text_in_cached"],
+        "audio_in": audio_in * rates["audio_in"],
+        "audio_in_cached": cached_audio * rates["audio_in_cached"],
+        "text_out": text_out * rates["text_out"],
+        "audio_out": audio_out * rates["audio_out"],
+    }
+    total = sum(parts.values()) / 1_000_000
+    return {
+        "cost_usd": round(total, 6),
+        "breakdown": {k: round(v / 1_000_000, 6) for k, v in parts.items() if v},
+        "tokens": {"text_in": text_in, "audio_in": audio_in, "cached_in": cached_text + cached_audio,
+                   "text_out": text_out, "audio_out": audio_out},
+    }
 
 
 def is_transient(exc: BaseException) -> bool:

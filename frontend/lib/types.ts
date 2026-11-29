@@ -22,6 +22,16 @@ export interface Usage {
   cost_usd: number;
   provider?: string;
   model?: string;
+  /** Realtime only: audio and text bill at very different rates, so the split is
+   *  the first thing you need when a voice turn looks expensive. */
+  realtime_tokens?: {
+    text_in: number;
+    audio_in: number;
+    cached_in: number;
+    text_out: number;
+    audio_out: number;
+  };
+  cost_breakdown?: Record<string, number>;
 }
 
 /** One LLM call's prompt, captured server-side for the drawer. Contents are
@@ -43,6 +53,9 @@ export interface TurnNotice {
 
 // One completed turn's trace — the unit the observability drawer renders.
 export interface Trace {
+  /** Which interface produced this turn. Voice turns are priced from the Realtime
+   *  usage block the browser receives; chat turns from the graph's own accounting. */
+  channel?: "chat" | "voice";
   message: string;
   answer: string;
   grounded: boolean;

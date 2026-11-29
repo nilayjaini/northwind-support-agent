@@ -35,6 +35,21 @@ export interface VoiceTranscriptItem {
   done: boolean;
 }
 
+export interface VoiceCitation {
+  source: string;
+  score: number;
+  snippet: string;
+}
+
+interface TurnToolRecord {
+  name: string;
+  status: string;
+  args: Record<string, unknown>;
+  result: unknown;
+  latency_ms: number;
+  error: string | null;
+}
+
 export interface VoiceToolEvent {
   name: string;
   status: "running" | "ok" | "error";
@@ -42,7 +57,12 @@ export interface VoiceToolEvent {
   error?: string | null;
 }
 
-export interface VoiceHandlers {
+/** One completed voice turn, priced and shaped like a chat trace by the backend. */
+export interface VoiceTraceHandlers {
+  onTrace: (trace: unknown) => void;
+}
+
+export interface VoiceHandlers extends VoiceTraceHandlers {
   onStatus: (s: VoiceStatus) => void;
   onTranscript: (item: VoiceTranscriptItem) => void;
   onTool: (ev: VoiceToolEvent) => void;
@@ -88,10 +108,15 @@ export class VoiceSession {
     if (!res.ok) {
       throw new Error(`could not start voice session: ${res.status} ${await res.text()}`);
     }
-    const { client_secret, model } = (await res.json()) as {
+    const minted = (await res.json()) as {
       client_secret: string;
       model: string;
+      instructions_preview?: string;
+      tools_offered?: string[];
     };
+    const { client_secret, model } = minted;
+    this.sessionInstructions = minted.instructions_preview ?? "";
+    this.toolsOffered = minted.tools_offered ?? [];
 
     // 2) Microphone. Browser echo cancellation matters here: without it the agent
     //    hears its own voice through the speakers and interrupts itself.
@@ -219,6 +244,22 @@ export class VoiceSession {
     else this.syncTimer = setTimeout(run, 400); // coalesce bursts of completions
   }
 
+  // --- per-turn observability accumulators ------------------------------------
+  // Voice audio and the Realtime usage block never reach our server (the browser
+  // peers straight with OpenAI), so the client is the only place this can be
+  // collected. It is posted to /realtime/trace, which prices it.
+  private turnTools: TurnToolRecord[] = [];
+  private turnCitations: VoiceCitation[] = [];
+  private turnMaxScore = 0;
+  private turnGrounded = false;
+  private turnStart = 0;
+  private turnInterrupted = false;
+  private lastUserText = "";
+  private lastAgentText = "";
+  private instructionsSent = false;
+  private sessionInstructions = "";
+  private toolsOffered: string[] = [];
+
   /** Conversation order, as the server created the items — the source of truth. */
   private order: string[] = [];
   private items = new Map<string, { role: "user" | "assistant"; text: string }>();
@@ -263,6 +304,16 @@ export class VoiceSession {
       payload = { error };
     }
     this.h.onTool({ name, status, latencyMs, error });
+    this.turnTools.push({
+      name, status, args, result: payload, latency_ms: latencyMs ?? 0, error,
+    });
+    // The policy-search tool carries the grounding signal for this turn.
+    if (name === "search_support_policies" && payload && typeof payload === "object") {
+      const p = payload as { citations?: VoiceCitation[]; max_score?: number; grounded?: boolean };
+      if (p.citations) this.turnCitations = p.citations;
+      this.turnMaxScore = p.max_score ?? 0;
+      this.turnGrounded = !!p.grounded;
+    }
 
     // The model needs output for EVERY call id or the conversation stalls mid-sentence,
     // so an error is returned as data rather than thrown away.
@@ -275,6 +326,55 @@ export class VoiceSession {
       },
     });
     this.send({ type: "response.create" });
+  }
+
+  /**
+   * Post one completed voice turn for the observability drawer.
+   *
+   * The server never sees voice audio or the Realtime usage block, so without this
+   * the drawer would show a voice call as zero turns, zero tokens and zero cost.
+   * Pricing is done server-side so chat and voice share one price table.
+   */
+  private async reportTurn(usage: Record<string, unknown>, cancelled: boolean) {
+    const hasContent = this.lastAgentText || this.turnTools.length || this.lastUserText;
+    if (!hasContent) return;
+
+    const body = {
+      session_id: this.sessionId,
+      user_text: this.lastUserText,
+      agent_text: this.lastAgentText,
+      usage,
+      tools: this.turnTools,
+      citations: this.turnCitations,
+      max_score: this.turnMaxScore,
+      grounded: this.turnGrounded,
+      latency_ms: this.turnStart ? Math.round(performance.now() - this.turnStart) : 0,
+      interrupted: cancelled || this.turnInterrupted,
+      // The voice "prompt" is the session instructions, set once — attach to the
+      // first turn so the drawer can show it without repeating it every turn.
+      instructions_preview: this.instructionsSent ? "" : this.sessionInstructions,
+      tools_offered: this.instructionsSent ? [] : this.toolsOffered,
+    };
+    this.instructionsSent = true;
+
+    // Reset per-turn accumulators before the await, so a fast next turn is clean.
+    this.turnTools = [];
+    this.turnCitations = [];
+    this.turnMaxScore = 0;
+    this.turnGrounded = false;
+    this.turnInterrupted = false;
+    this.turnStart = 0;
+
+    try {
+      const r = await fetch(`${API_BASE}/realtime/trace`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) this.h.onTrace(await r.json());
+    } catch {
+      // Observability is best-effort: never let it break the call.
+    }
   }
 
   private onServerEvent(ev: Record<string, any>) {
@@ -290,6 +390,8 @@ export class VoiceSession {
       // --- caller speech ---------------------------------------------------------
       case "input_audio_buffer.speech_started":
         // Barge-in: the caller started talking over the agent.
+        this.turnStart = performance.now();
+        if (this.lastAgentText) this.turnInterrupted = true;
         this.cutAgentAudio();
         this.h.onInterrupt();
         this.h.onStatus("listening");
@@ -306,6 +408,7 @@ export class VoiceSession {
           id: ev.item_id, role: "user", text: ev.transcript ?? "", done: true,
         });
         this.note(ev.item_id, "user", ev.transcript ?? "");
+        this.lastUserText = ev.transcript ?? "";
         this.scheduleSync();
         this.h.onStatus("thinking");
         break;
@@ -323,6 +426,7 @@ export class VoiceSession {
           id: ev.item_id, role: "assistant", text: ev.transcript ?? "", done: true,
         });
         this.note(ev.item_id, "assistant", ev.transcript ?? "");
+        this.lastAgentText = ev.transcript ?? "";
         this.scheduleSync();
         break;
 
@@ -337,6 +441,7 @@ export class VoiceSession {
         if (status === "failed") {
           this.h.onError(ev.response?.status_details?.error?.message ?? "voice response failed");
         }
+        void this.reportTurn(ev.response?.usage ?? {}, status === "cancelled");
         if (!this.closed) this.h.onStatus("listening");
         break;
       }

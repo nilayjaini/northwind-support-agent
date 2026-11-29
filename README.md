@@ -79,6 +79,21 @@ bug that makes an agent feel like it ignored you:
 Semantic VAD (intonation-based) is used over a silence timer because a support caller
 pauses mid-sentence to read an account number, and a timer cuts them off.
 
+**Voice observability.** Voice audio and the Realtime usage block never touch our
+server, so the drawer would otherwise show a voice call as zero turns, zero tokens and
+zero cost. The client reports each completed turn to `/realtime/trace` — tool calls,
+retrieved citations, latency, whether the caller interrupted, and the verbatim
+`response.done.usage` — and the **server prices it**, so chat and voice share one
+pricing table. Voice turns then render in the same drawer as chat turns, tagged by
+channel.
+
+Realtime billing is not one rate: audio input is **8x** text input and audio output is
+**4x** text output, and `cached_tokens` is a discounted subset of input rather than an
+extra charge. A blended per-token number would be badly wrong, so the drawer breaks
+each turn into `audio_in / audio_out / text_in / text_out / cached` and shows which
+line dominates — on a real refund call that was audio input at **84%** of turn cost.
+`tests/test_voice_cost.py` pins the ratios and the cached-token subset rule.
+
 **Two voice bugs worth knowing about**, both found by actually making calls:
 
 1. **Transcription drifted out of English.** An accented speaker spelling out an email
@@ -151,7 +166,7 @@ cd backend && DATABASE_URL='postgresql://...' python -m app.ingest
 ## Testing
 
 ```bash
-cd backend  && pytest -q      # 49 tests (44 offline + 5 pgvector integration)
+cd backend  && pytest -q      # 57 tests (52 offline + 5 pgvector integration)
 cd frontend && npm test       # 27 tests — SSE framing + turn reduction
 ```
 
@@ -296,9 +311,9 @@ backend/
     routes/              chat (SSE), realtime (voice token), observability
     main.py              FastAPI app
   kb/                    seed support policies (the RAG corpus)
-  tests/                 49 tests: chunking, tool guardrails, graph
+  tests/                 57 tests: chunking, tool guardrails, graph
                          orchestration, resilience ladder, pgvector
-                         parity, chat/voice memory ordering
+                         parity, memory ordering, realtime cost
 frontend/
   lib/voice.ts           WebRTC Realtime client (barge-in, tools, metering)
   lib/useVoice.ts        React binding for the voice session

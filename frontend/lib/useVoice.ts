@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useRef, useState } from "react";
 import { VoiceSession, type VoiceStatus, type VoiceToolEvent } from "./voice";
+import type { Trace } from "./types";
 
 export interface VoiceTurn {
   id: string;
@@ -16,6 +17,9 @@ export function useVoice(sessionId: string, onClosed?: () => void) {
   const [levels, setLevels] = useState<{ mic: number; agent: number }>({ mic: 0, agent: 0 });
   const [error, setError] = useState<string | null>(null);
   const [interruptions, setInterruptions] = useState(0);
+  // Voice turn traces, shaped by the backend to match chat traces so the drawer
+  // renders both through one code path.
+  const [traces, setTraces] = useState<Trace[]>([]);
   const ref = useRef<VoiceSession | null>(null);
 
   const upsert = useCallback((item: VoiceTurn) => {
@@ -37,6 +41,7 @@ export function useVoice(sessionId: string, onClosed?: () => void) {
     setTurns([]);
     setTools([]);
     setInterruptions(0);
+    setTraces([]);
 
     const session = new VoiceSession(sessionId, {
       onStatus: setStatus,
@@ -56,6 +61,26 @@ export function useVoice(sessionId: string, onClosed?: () => void) {
         }),
       onLevels: (mic, agent) => setLevels({ mic, agent }),
       onError: (m) => setError(m),
+      onTrace: (raw) => {
+        const d = raw as Record<string, any>;
+        setTraces((prev) => [...prev, {
+          channel: "voice",
+          message: d.message ?? "(spoken turn)",
+          answer: d.answer ?? "",
+          grounded: !!d.grounded,
+          escalated: !!d.escalated,
+          degraded: !!d.degraded,
+          degradedReason: d.degraded_reason ?? null,
+          maxScore: d.max_score ?? 0,
+          citations: d.citations ?? [],
+          tools: d.tool_events ?? [],
+          prompts: d.prompt_traces ?? [],
+          notices: [],
+          usage: d.usage ?? { prompt_tokens: 0, completion_tokens: 0, cost_usd: 0 },
+          latencyMs: d.latency_ms ?? 0,
+          serverLatencyMs: d.latency_ms ?? 0,
+        }]);
+      },
       onInterrupt: () => setInterruptions((n) => n + 1),
     });
 
@@ -88,5 +113,6 @@ export function useVoice(sessionId: string, onClosed?: () => void) {
     else void start();
   }, [start, stop]);
 
-  return { status, turns, tools, levels, error, interruptions, active: status !== "idle", start, stop, toggle };
+  return { status, turns, tools, levels, error, interruptions, traces,
+           active: status !== "idle", start, stop, toggle };
 }
