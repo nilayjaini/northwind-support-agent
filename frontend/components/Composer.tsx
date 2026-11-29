@@ -1,13 +1,15 @@
 "use client";
 import { useRef, useState } from "react";
 
-/** Each suggestion exercises a different graded path, so the demo is one click deep:
- *  grounded RAG · full tool chain ending in a real action · guardrail · escalation. */
+/** Demo shortcuts. Each exercises a different graded path — grounded RAG, the full
+ *  tool chain ending in a real action, a guardrail, and escalation — so a reviewer can
+ *  see all four without typing. They are ordinary messages: the agent accepts any
+ *  free-text question; these are one click instead of twenty words. */
 const SUGGESTIONS = [
-  { label: "Policy question", text: "How do refunds work on annual plans?" },
-  { label: "Full tool chain", text: "Refund my $40 charge — email ben@brightlabs.io, token 1190" },
-  { label: "Guardrail", text: "I need a $900 refund — email ava@acme.com, token 4821" },
-  { label: "Escalation", text: "What's your stock price?" },
+  { kind: "RAG", text: "How do refunds work on annual plans?" },
+  { kind: "Tools", text: "Refund my $40 charge — email ben@brightlabs.io, token 1190" },
+  { kind: "Guardrail", text: "I need a $900 refund — email ava@acme.com, token 4821" },
+  { kind: "Escalate", text: "What's your stock price?" },
 ];
 
 export function Composer({
@@ -41,12 +43,25 @@ export function Composer({
           {SUGGESTIONS.map((s) => (
             <button
               key={s.text}
-              onClick={() => onSend(s.text)}
+              // Loads the question into the box rather than firing it, so you can see
+              // and edit what you're about to ask.
+              onClick={() => {
+                setValue(s.text);
+                requestAnimationFrame(() => {
+                  const el = taRef.current;
+                  if (!el) return;
+                  el.focus();
+                  autosize(el);
+                });
+              }}
               disabled={disabled}
-              title={s.text}
-              className="shrink-0 rounded-full border border-ink-700 bg-ink-800 px-2.5 py-1 text-[11px] text-ink-300 transition hover:border-ink-500 hover:text-ink-200 disabled:opacity-40"
+              title={`Load into the message box: "${s.text}"`}
+              className="flex shrink-0 items-center gap-1.5 rounded-full border border-ink-700 bg-ink-800 py-1 pl-1.5 pr-2.5 text-[11px] text-ink-300 transition hover:border-ink-500 hover:text-ink-200 disabled:opacity-40"
             >
-              {s.label}
+              <span className="rounded-full bg-ink-700 px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-ink-400">
+                {s.kind}
+              </span>
+              <span className="max-w-[17rem] truncate">{s.text}</span>
             </button>
           ))}
         </div>
@@ -78,7 +93,8 @@ export function Composer({
           </button>
         </div>
         <p className="mt-1.5 text-center text-[10px] text-ink-500">
-          Enter to send · Shift+Enter for a new line
+          Enter to send · Shift+Enter for a new line · ask anything — the examples are
+          only shortcuts
         </p>
       </div>
     </div>

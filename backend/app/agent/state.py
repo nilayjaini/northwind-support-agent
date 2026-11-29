@@ -58,6 +58,8 @@ class AgentState(TypedDict, total=False):
     answer: str
     escalated: bool
     escalation_reason: str | None
+    escalation_kind: str | None             # out_of_scope | security_incident | ...
+    escalation_message: str | None          # customer-facing wording for that kind
 
     # --- Observability ---
     prompt_tokens: int

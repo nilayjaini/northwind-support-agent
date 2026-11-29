@@ -48,8 +48,11 @@ async def test_refund_blocked_when_not_active():
 
 
 async def test_refund_requires_secondary_approval_over_limit():
+    # $900 matches a real charge (CH-5530), so it clears the amount guardrail and is
+    # then stopped by the approval limit — both guardrails, in order.
     out = await execute_action("issue_refund", "ava@acme.com", 900)
     assert out["result"]["status"] == "pending_secondary_approval"
+    assert out["result"]["amount_usd"] == 900
 
 
 async def test_refund_completes_within_limit():

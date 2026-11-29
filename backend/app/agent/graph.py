@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import re
 import time
 from typing import Any
 
@@ -64,7 +65,11 @@ Rules:
     2. check_subscription_tier  — what the customer is entitled to
     3. check_contract_status    — whether the account is in good standing
     4. get_tier_docs            — the guide for THAT tier, so your answer matches their plan
-    5. execute_action           — only once steps 1-4 support it
+    5. get_recent_charges       — BEFORE any refund, to find the actual charge
+    6. execute_action           — only once the steps above support it
+- NEVER invent a refund amount. It must match a charge from get_recent_charges. If the
+  customer didn't name an amount, call get_recent_charges and either use the matching
+  charge or ask them which one they mean. An account's MRR is not a refund amount.
   You may call steps 2-4 together in one turn. Cite the tier guide when it changes the
   outcome (for example, a free account that cannot be refunded).
 - Use execute_action for the actual change (issue_refund / schedule_callback / reset_access).
@@ -77,6 +82,53 @@ Rules:
 - Keep replies concise and specific. Cite the policy you relied on."""
 
 _PREVIEW_CHARS = 600
+
+# Deterministic escalation intents, checked BEFORE the model sees the turn.
+#
+# Why patterns and not the LLM: the support policy says a security report or an
+# explicit request for a human must escalate every time. Leaving that to retrieval
+# scores failed in testing — "someone hacked my account" scored 0.32, just under the
+# grounding threshold, so a genuine security incident was answered with the generic
+# "I don't have a grounded answer" line. A safety rule that fires 97% of the time is
+# not a safety rule, and this path also costs nothing and adds no latency.
+_ESCALATION_INTENTS: list[tuple[str, re.Pattern, str, str]] = [
+    (
+        "security_incident",
+        re.compile(r"\b(hack(ed|ing)?|breach(ed)?|compromis(ed|e)|stolen|phish(ing|ed)?|"
+                   r"unauthori[sz]ed|fraud(ulent)?|someone (else )?(is )?(in|accessed|logged)|"
+                   r"logins? i don'?t recogni[sz]e|identity theft)\b", re.I),
+        "Reported security incident — policy requires immediate human escalation.",
+        "That sounds like a possible security incident, and I'm treating it as urgent. "
+        "I'm escalating you straight to our security team rather than handling it here. "
+        "In the meantime, don't share any codes or passwords with anyone — including me.",
+    ),
+    (
+        "human_requested",
+        re.compile(r"\b(speak|talk|connect|transfer|escalate)\s+(to|with|me to)?\s*"
+                   r"(a |an )?(human|person|agent|manager|supervisor|someone real)\b|"
+                   r"\b(real person|human being)\b", re.I),
+        "Customer explicitly asked for a human.",
+        "Of course — I'm handing you to a human specialist now. Everything from this "
+        "conversation goes with you, so you won't need to repeat yourself.",
+    ),
+    (
+        "repeat_contact",
+        re.compile(r"\b((second|third|fourth|\d+(st|nd|rd|th))\s+time|again and again|"
+                   r"nobody (has )?(helped|responded)|no one (has )?(helped|responded)|"
+                   r"still (not|haven'?t been) (fixed|resolved|helped))\b", re.I),
+        "Repeat contact with an unresolved issue — policy routes to a human.",
+        "I'm sorry — you shouldn't have had to chase this. I'm escalating you to a "
+        "specialist who can see the full history and take ownership of it.",
+    ),
+]
+
+
+def detect_escalation_intent(message: str) -> tuple[str, str, str] | None:
+    """Return (kind, reason, customer_message) when policy mandates escalation."""
+    for kind, pattern, reason, reply in _ESCALATION_INTENTS:
+        if pattern.search(message):
+            return kind, reason, reply
+    return None
 
 
 def _redact(messages: list[dict]) -> list[dict[str, str]]:
@@ -111,35 +163,59 @@ def _build_prompt(state: AgentState) -> list[dict]:
 async def retrieve(state: AgentState) -> dict:
     t0 = time.perf_counter()
     await emit({"type": "step", "node": "retrieve", "status": "running"})
+
+    # Safety routing is checked up front: a security report must escalate whether or
+    # not the policy corpus happens to retrieve well for it.
+    intent = detect_escalation_intent(state["user_message"])
+    intent_patch = {}
+    if intent:
+        kind, reason, reply = intent
+        intent_patch = {"escalation_kind": kind, "escalation_reason": reason,
+                        "escalation_message": reply}
     try:
         hits = await get_store().search(state["user_message"])
     except Exception as e:  # retrieval is best-effort; a dead index must not 500 the turn
         await emit({"type": "step", "node": "retrieve", "status": "error", "error": str(e)[:200]})
-        return {"citations": [], "max_score": 0.0, "grounded": False,
+        return {**intent_patch, "citations": [], "max_score": 0.0, "grounded": False,
                 "degraded": True, "degraded_reason": f"retrieval unavailable: {type(e).__name__}"}
     max_score = hits[0]["score"] if hits else 0.0
     grounded = max_score >= settings.confidence_threshold
     await emit({"type": "retrieval", "citations": hits, "max_score": max_score,
                 "grounded": grounded, "latency_ms": int((time.perf_counter() - t0) * 1000)})
-    return {"citations": hits, "max_score": max_score, "grounded": grounded}
+    return {**intent_patch, "citations": hits, "max_score": max_score, "grounded": grounded}
 
 
 def route(state: AgentState) -> str:
-    """Confidence gate. Below the threshold the question is out of scope for our
-    policy corpus, so we escalate rather than let the model improvise."""
+    """Two gates, in order.
+
+    1. Policy-mandated escalation (security, human requested, repeat contact) — a
+       deterministic check that fires regardless of retrieval score.
+    2. The confidence gate: below threshold the question is out of scope for our
+       policy corpus, so we escalate rather than let the model improvise."""
+    if state.get("escalation_kind"):
+        return "escalate"
     return "agent" if state.get("grounded") else "escalate"
 
 
 async def escalate(state: AgentState) -> dict:
-    reason = (f"Retrieval confidence {state.get('max_score', 0):.2f} below "
-              f"threshold {settings.confidence_threshold:.2f} (out of scope).")
-    msg = ("I don't have a grounded answer for that in our support policies, so I'm "
-           "escalating you to a human specialist who can help. You'll keep this session.")
+    """Hand off to a human. The wording matters: telling someone reporting a breach
+    that we 'don't have a grounded answer' reads as indifference, so a policy-mandated
+    escalation carries its own message."""
+    kind = state.get("escalation_kind")
+    if kind:
+        reason = state.get("escalation_reason") or f"Policy escalation: {kind}"
+        msg = state.get("escalation_message") or ""
+    else:
+        reason = (f"Retrieval confidence {state.get('max_score', 0):.2f} below "
+                  f"threshold {settings.confidence_threshold:.2f} (out of scope).")
+        msg = ("I don't have a grounded answer for that in our support policies, so I'm "
+               "escalating you to a human specialist who can help. You'll keep this session.")
     await emit({"type": "step", "node": "escalate", "status": "running"})
-    await emit({"type": "escalation", "reason": reason})
+    await emit({"type": "escalation", "reason": reason, "kind": kind or "out_of_scope"})
     for word in msg.split(" "):
         await emit({"type": "token", "text": word + " "})
-    return {"escalated": True, "escalation_reason": reason, "answer": msg.strip()}
+    return {"escalated": True, "escalation_reason": reason,
+            "escalation_kind": kind or "out_of_scope", "answer": msg.strip()}
 
 
 async def agent(state: AgentState) -> dict:

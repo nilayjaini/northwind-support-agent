@@ -32,6 +32,15 @@ _CUSTOMERS: dict[str, dict[str, Any]] = {
         "contract_status": "active",
         "account_manager": "Priya Raman",
         "mrr_usd": 7400,
+        "charges": [
+            {"id": "CH-5512", "date": "2026-11-01", "amount_usd": 7400.00,
+             "description": "Enterprise annual seat block", "refunded": False},
+            # A real charge that is also over the approval limit, so the demo shows
+            # BOTH guardrails in sequence: the amount matches a charge, and then the
+            # size of it still requires a second approver.
+            {"id": "CH-5530", "date": "2026-11-18", "amount_usd": 900.00,
+             "description": "Overage — additional API volume", "refunded": False},
+        ],
     },
     "ben@brightlabs.io": {
         "name": "Ben Ortiz",
@@ -40,6 +49,14 @@ _CUSTOMERS: dict[str, dict[str, Any]] = {
         "contract_status": "active",
         "account_manager": None,
         "mrr_usd": 245,
+        "charges": [
+            # A genuine duplicate: two identical charges on the same day. This is what
+            # lets the agent refund the RIGHT amount instead of guessing from MRR.
+            {"id": "CH-7781", "date": "2026-11-12", "amount_usd": 40.00,
+             "description": "Pro plan — additional seat", "refunded": False},
+            {"id": "CH-7782", "date": "2026-11-12", "amount_usd": 40.00,
+             "description": "Pro plan — additional seat (duplicate)", "refunded": False},
+        ],
     },
     "cleo@fringe.dev": {
         "name": "Cleo Park",
@@ -48,6 +65,10 @@ _CUSTOMERS: dict[str, dict[str, Any]] = {
         "contract_status": "past_due",
         "account_manager": None,
         "mrr_usd": 98,
+        "charges": [
+            {"id": "CH-6120", "date": "2026-10-28", "amount_usd": 98.00,
+             "description": "Pro plan — monthly", "refunded": False},
+        ],
     },
     "dan@freemail.com": {
         "name": "Dan Brooks",
@@ -56,6 +77,7 @@ _CUSTOMERS: dict[str, dict[str, Any]] = {
         "contract_status": "active",
         "account_manager": None,
         "mrr_usd": 0,
+        "charges": [],
     },
 }
 
@@ -126,7 +148,32 @@ async def get_tier_docs(tier: str) -> dict[str, Any]:
     return await _guarded("get_tier_docs", _run)
 
 
-# --- Tool 5: simulated action (the "write" the agent performs) -------------------
+# --- Tool 5: recent charges ------------------------------------------------------
+async def get_recent_charges(email: str) -> dict[str, Any]:
+    """Real charge history. Exists because of a bug worth remembering: asked to fix a
+    duplicate charge with no amount stated, the agent took `mrr_usd` from the tier
+    lookup and refunded that — a number nobody had confirmed was ever charged. A
+    refund amount must come from data, not inference."""
+    async def _run():
+        cust = _CUSTOMERS.get(email.lower().strip())
+        if cust is None:
+            raise ToolError(f"No account found for {email}")
+        charges = [dict(c) for c in cust.get("charges", [])]
+        # Flag same-day, same-amount pairs so the agent can reason about duplicates.
+        seen: dict[tuple, int] = {}
+        for c in charges:
+            key = (c["date"], c["amount_usd"])
+            seen[key] = seen.get(key, 0) + 1
+        for c in charges:
+            c["possible_duplicate"] = seen[(c["date"], c["amount_usd"])] > 1
+        return {"email": email, "charges": charges,
+                "total_charges": len(charges),
+                "note": ("No charges on file." if not charges else
+                         "Refund only an amount that matches a charge id below.")}
+    return await _guarded("get_recent_charges", _run)
+
+
+# --- Tool 6: simulated action (the "write" the agent performs) -------------------
 async def execute_action(action: str, email: str, amount_usd: float = 0.0) -> dict[str, Any]:
     """Simulate a side-effecting action (issue_refund, schedule_callback, reset_access).
     Enforces the policy guardrails so the agent can't over-act on a low tier."""
@@ -139,6 +186,25 @@ async def execute_action(action: str, email: str, amount_usd: float = 0.0) -> di
                 raise ToolError("Free accounts have no charges to refund")
             if cust["contract_status"] != "active":
                 raise ToolError(f"Cannot refund: contract is {cust['contract_status']}")
+
+            # Guardrail: the amount must correspond to a real charge. Without this the
+            # model can invent a plausible-looking number (it once used the account's
+            # MRR) and the refund would silently succeed for the wrong value.
+            charges = cust.get("charges", [])
+            if not charges:
+                raise ToolError("No charges on file to refund")
+            if amount_usd <= 0:
+                raise ToolError(
+                    "Refund amount missing. Call get_recent_charges and refund an "
+                    "amount that matches a specific charge.")
+            valid = {round(float(c["amount_usd"]), 2) for c in charges if not c.get("refunded")}
+            if round(float(amount_usd), 2) not in valid:
+                raise ToolError(
+                    f"Refund of ${amount_usd:.2f} does not match any refundable charge "
+                    f"on this account (refundable amounts: "
+                    f"{', '.join(f'${v:.2f}' for v in sorted(valid)) or 'none'}). "
+                    f"Confirm the amount with the customer before retrying.")
+
             if amount_usd > settings.refund_secondary_approval_usd:
                 return {"action": action, "status": "pending_secondary_approval",
                         "amount_usd": amount_usd,
@@ -159,6 +225,7 @@ TOOLS = {
     "check_subscription_tier": check_subscription_tier,
     "check_contract_status": check_contract_status,
     "get_tier_docs": get_tier_docs,
+    "get_recent_charges": get_recent_charges,
     "execute_action": execute_action,
 }
 
@@ -183,12 +250,17 @@ TOOL_SPECS = [
      "description": "Fetch the support guide text specific to a tier.",
      "parameters": {"type": "object", "properties": {"tier": {"type": "string"}},
                     "required": ["tier"]}},
+    {"name": "get_recent_charges",
+     "description": "List the account's recent charges with ids, dates and amounts, flagging same-day duplicates. Call this before issuing any refund — a refund amount must match a real charge, never an estimate.",
+     "parameters": {"type": "object", "properties": {"email": {"type": "string"}},
+                    "required": ["email"]}},
     {"name": "execute_action",
      "description": "Perform a simulated support action: issue_refund, schedule_callback, or reset_access. Enforces tier/contract guardrails.",
      "parameters": {"type": "object",
                     "properties": {"action": {"type": "string",
                                               "enum": ["issue_refund", "schedule_callback", "reset_access"]},
                                    "email": {"type": "string"},
-                                   "amount_usd": {"type": "number"}},
+                                   "amount_usd": {"type": "number",
+                                                  "description": "For issue_refund: must exactly match a charge from get_recent_charges."}},
                     "required": ["action", "email"]}},
 ]
