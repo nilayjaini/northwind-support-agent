@@ -42,10 +42,94 @@ memory, so a conversation started by typing continues seamlessly by voice and ba
 
 | Requirement | Implementation |
 |---|---|
-| Dual-interface UI + observability | `frontend/` — SSE chat, Realtime voice w/ waveform + transcript + interruption, collapsible trace/latency/token/cost drawer |
+| Dual-interface UI + observability | `frontend/` — SSE chat with live step chips; Realtime voice (`lib/voice.ts`) with canvas waveform, live transcripts and two-sided barge-in; collapsible drawer surfacing prompt traces, latency, tokens and cost |
 | RAG & grounding | `app/rag/store.py` — pgvector (prod) / in-memory (demo), heading-aware chunking, cosine **confidence gate** that escalates below threshold |
 | Multi-step tool orchestration | `app/agent/graph.py` + `tools.py` — LangGraph loop chaining ≥3 mock tools (identity, tier, contract) + tier-docs + a simulated action, streaming tool progress |
-| Resilience & state | retries w/ backoff + cross-provider fallback (`app/llm.py`), tool timeouts + fault injection (`tools.py`), session memory shared across chat & voice |
+| Resilience & state | retry ladder + cross-provider failover (`app/llm.py`), tool timeouts + fault injection (`tools.py`), stream error boundary, session memory shared across chat & voice (`/realtime/turn`) |
+
+## Voice mode
+
+The browser peers **directly** with OpenAI over WebRTC. Audio never takes an extra hop
+through our server, and the API key never reaches the client — `/realtime/session`
+mints a short-lived ephemeral token (`ek_…`) instead.
+
+```
+browser ──WebRTC audio──────────────────► OpenAI Realtime (gpt-realtime)
+   │                                            │
+   │ 1. POST /realtime/session (ek_ token)      │ 3. function_call
+   │ 2. POST /v1/realtime/calls (SDP)           ▼
+   └──────────────► FastAPI ◄── 4. POST /agent/tool (same registry as chat)
+                       └─────── 5. POST /realtime/turn → shared session memory
+```
+
+**One brain, two interfaces.** Voice binds the same tool registry as chat, plus a
+`search_support_policies` tool (voice has no `retrieve` node in front of it, so
+grounding is a tool call). `/realtime/session` seeds the session with the chat
+transcript, and `/realtime/turn` writes spoken turns back — so you can type a
+question, switch to voice mid-conversation, and the agent already knows the context.
+
+**Interruption (barge-in) is handled in two halves**, and doing only one is the classic
+bug that makes an agent feel like it ignored you:
+
+| Half | Mechanism |
+|---|---|
+| Server | `turn_detection: {type: semantic_vad, interrupt_response: true}` — OpenAI cancels the in-flight response the moment it detects speech. `response.done` then reports `cancelled`, which is a normal outcome, not a failure. |
+| Client | On `input_audio_buffer.speech_started` we flush the `<audio>` element's jitter buffer. Without this the caller keeps hearing a sentence the model already abandoned. |
+
+Semantic VAD (intonation-based) is used over a silence timer because a support caller
+pauses mid-sentence to read an account number, and a timer cuts them off.
+
+**API migration note.** `/v1/realtime/sessions` and `gpt-4o-realtime-preview` are both
+retired — they return 404 / `model_not_found`. This targets the GA surface:
+`POST /v1/realtime/client_secrets` to mint, `POST /v1/realtime/calls` for the SDP
+exchange, model `gpt-realtime`. Event names (`response.output_audio_transcript.delta`,
+`response.function_call_arguments.done`, …), the SDP handshake and a full tool round
+trip were each verified against the live API rather than assumed.
+
+## Deploying
+
+Two services. Both free tiers are enough for a demo.
+
+**1. Backend → Render** (blueprint committed as `render.yaml`)
+
+New ▸ Blueprint ▸ point at this repo. Render reads `render.yaml` and builds
+`backend/Dockerfile`. Then set the secrets it marks `sync: false`:
+
+| Variable | Value |
+|---|---|
+| `OPENAI_API_KEY` | your key |
+| `CORS_ORIGINS` | your Vercel URL, e.g. `https://your-app.vercel.app` |
+| `ANTHROPIC_API_KEY` | optional — enables cross-provider failover |
+| `DATABASE_URL` | optional — Supabase pgvector DSN. Empty = in-memory |
+
+**2. Frontend → Vercel**
+
+Import the repo, set **Root Directory** to `frontend`, and add one env var:
+
+```
+NEXT_PUBLIC_API_BASE=https://your-api.onrender.com
+```
+
+Then redeploy the backend with `CORS_ORIGINS` set to the Vercel URL it gave you.
+
+**3. If using Supabase pgvector**, seed the index once after setting `DATABASE_URL`:
+
+```bash
+cd backend && DATABASE_URL='postgresql://...' python -m app.ingest
+```
+
+### Deployment trade-offs worth knowing
+
+- **Voice needs HTTPS.** `getUserMedia` is blocked on plain HTTP, so the demo must be
+  on the Vercel domain (or `localhost`, which browsers treat as secure).
+- **Render's free tier sleeps** after ~15 minutes idle and takes ~50s to wake. Wake the
+  backend before recording a demo, or use a paid instance.
+- **Single worker, on purpose.** Session memory and the in-memory index are
+  process-local. Scaling horizontally means moving memory to Redis and retrieval to
+  pgvector first — both are already behind interfaces that make it a config change,
+  not a rewrite.
+- **Cold starts re-embed the KB** (22 chunks, a fraction of a cent). Setting
+  `DATABASE_URL` removes that by persisting vectors in Postgres.
 
 ## Testing
 
@@ -198,9 +282,14 @@ backend/
   tests/                 41 tests: chunking, tool guardrails, graph
                          orchestration, resilience ladder, pgvector parity
 frontend/
+  lib/voice.ts           WebRTC Realtime client (barge-in, tools, metering)
+  lib/useVoice.ts        React binding for the voice session
   lib/sse.ts             spec-correct SSE framer (CRLF/LF/CR)
   lib/turn.ts            pure stream -> UI turn reducer (tested)
   lib/useChat.ts         React binding over the reducer
   lib/api.ts             POST + SSE transport
-  components/            message, step trail, composer, observability drawer
+  components/            message, step trail, composer, waveform,
+                         voice panel, observability drawer
+backend/Dockerfile       container image for Render / Cloud Run
+render.yaml              Render blueprint (infra as code)
 ```
