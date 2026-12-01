@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { streamChat, resetSession, fetchHistory } from "./api";
 import { EMPTY_LIVE, TurnAccumulator, type LiveView } from "./turn";
 import type { ChatMessage, Trace } from "./types";
@@ -111,6 +111,18 @@ export function useChat(sessionId: string) {
     setError(null);
     await resetSession(sessionId).catch(() => {});
   }, [sessionId]);
+
+  // Restore the conversation on mount. Without this the durable session id would be
+  // pointless: the server remembered the transcript, but the UI started blank, so a
+  // refresh still LOOKED like amnesia. Runs when the id changes, which is also what
+  // clears the view when the user starts a new session.
+  useEffect(() => {
+    setMessages([]);
+    setDraft("");
+    setLive(EMPTY_LIVE);
+    setError(null);
+    if (sessionId) void refreshHistory();
+  }, [sessionId, refreshHistory]);
 
   return { messages, draft, live, isStreaming, error, send, stop, reset, refreshHistory };
 }

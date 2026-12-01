@@ -18,7 +18,13 @@ services:
       - key: CORS_ORIGINS
         sync: false            # your Vercel URL, e.g. https://your-app.vercel.app
       - key: DATABASE_URL
-        sync: false            # optional: Supabase pgvector DSN. Empty = in-memory
+        sync: false            # Supabase/Postgres DSN. Holds BOTH the pgvector index
+                               # and the conversation record. Empty = in-memory, which
+                               # means transcripts are lost on every restart — and
+                               # Render restarts free instances, so set it.
+      - key: ADMIN_TOKEN
+        generateValue: true    # operator console at /admin. Read it from the Render
+                               # dashboard. If unset, /admin/* returns 404.
       - key: ENVIRONMENT
         value: production
       - key: LLM_PROVIDER

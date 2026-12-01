@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -27,9 +28,12 @@ from langgraph.graph import StateGraph, END
 
 from app.config import get_settings
 from app.agent.state import AgentState
-from app.agent.tools import TOOLS, TOOL_SPECS, ToolError, ToolUnavailable
+from app.agent.tools import TOOLS, TOOL_SPECS, SESSION_AWARE, ToolError, ToolUnavailable
+from app.persistence import get_persistence, new_ticket_ref
 from app.llm import stream_turn
 from app.rag.store import get_store
+
+log = logging.getLogger("support.graph")
 
 settings = get_settings()
 
@@ -59,6 +63,12 @@ SYSTEM_PROMPT = """You are Northwind's customer-support agent. You are grounded,
 Rules:
 - Answer ONLY from the retrieved support policies provided in context. If the policies do
   not cover the question, say so and escalate — never invent policy.
+- If a lookup comes back "No account found", the caller is new. Ask for their full
+  name and email, then call register_customer. Give them the verification token and the
+  ticket reference exactly as the tool returned them, and tell them to keep the token
+  for future contacts. Never invent a token, and never call register_customer for an
+  email that already has an account — issuing a fresh token to whoever types a known
+  address is account takeover.
 - For any account-specific request (billing, refunds, access, seats, callbacks) follow
   this verification chain IN ORDER, and do not skip a step:
     1. verify_identity          — never act on an unverified account
@@ -131,6 +141,35 @@ def detect_escalation_intent(message: str) -> tuple[str, str, str] | None:
     return None
 
 
+# Signals that a turn is an ACCOUNT REQUEST rather than a policy question.
+#
+# Why this is needed, from a failure on a live run: a brand-new caller said "I was
+# charged for something I did not order. My email is …". Retrieval scored 0.31 — the
+# policy corpus has nothing about *this* customer — so the grounding gate escalated
+# before the agent could run a single tool. Registration was unreachable, and so was
+# every naturally-phrased billing request; only questions worded like the policy docs
+# got service.
+#
+# The grounding gate exists to stop the model inventing POLICY. It was being used to
+# decide whether to serve the customer at all, which is a different question. An
+# account request goes to the agent even on weak retrieval: the tools enforce identity,
+# tier, contract and amount guardrails themselves, and the prompt still forbids stating
+# uncited policy.
+_ACTION_INTENT = re.compile(
+    r"(?:[^@\s]+@[^@\s.]+\.[^@\s]{2,})"                 # an email address
+    r"|\b(refund|charged?|charge|billed?|billing|invoice|payment|double[- ]charge"
+    r"|duplicate charge|cancel|subscription|upgrade|downgrade|seat|plan"
+    r"|my (account|plan|tier|card|access)|reset (my )?(access|password)"
+    r"|call ?back|register|sign ?up|create an account|new account|open an account"
+    r"|verification token|my token|ticket number|reference number)\b",
+    re.I)
+
+
+def detect_action_intent(message: str) -> bool:
+    """True when the turn is about THIS customer's account, not about policy."""
+    return bool(_ACTION_INTENT.search(message or ""))
+
+
 def _redact(messages: list[dict]) -> list[dict[str, str]]:
     """Truncated, serialisable copy of the prompt for the observability drawer.
     Previews only — we never ship a raw key or an unbounded context blob to the client."""
@@ -152,11 +191,21 @@ def _redact(messages: list[dict]) -> list[dict[str, str]]:
 
 def _build_prompt(state: AgentState) -> list[dict]:
     context = "\n\n".join(f"[{c['source']}] {c['snippet']}" for c in state.get("citations", []))
-    return [
+    prompt = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "system", "content": f"Retrieved support policies:\n{context}"},
-        *state.get("messages", []),
     ]
+    # Reached the agent on an account request despite weak retrieval. Say so, so the
+    # model uses tools and asks questions instead of filling the gap with invented
+    # policy — the exact risk the grounding gate was protecting against.
+    if not state.get("grounded"):
+        prompt.append({"role": "system", "content":
+                       "NOTE: retrieval was weak for this turn, so the policies above may "
+                       "not cover it. Handle the account request with tools and plain "
+                       "questions. Do NOT state any policy, limit, timeframe or entitlement "
+                       "you cannot cite from the text above — if the answer depends on "
+                       "policy you don't have, say so and escalate."})
+    return [*prompt, *state.get("messages", [])]
 
 
 # --- Nodes -----------------------------------------------------------------------
@@ -167,11 +216,11 @@ async def retrieve(state: AgentState) -> dict:
     # Safety routing is checked up front: a security report must escalate whether or
     # not the policy corpus happens to retrieve well for it.
     intent = detect_escalation_intent(state["user_message"])
-    intent_patch = {}
+    intent_patch = {"action_intent": detect_action_intent(state["user_message"])}
     if intent:
         kind, reason, reply = intent
-        intent_patch = {"escalation_kind": kind, "escalation_reason": reason,
-                        "escalation_message": reply}
+        intent_patch |= {"escalation_kind": kind, "escalation_reason": reason,
+                         "escalation_message": reply}
     try:
         hits = await get_store().search(state["user_message"])
     except Exception as e:  # retrieval is best-effort; a dead index must not 500 the turn
@@ -186,15 +235,24 @@ async def retrieve(state: AgentState) -> dict:
 
 
 def route(state: AgentState) -> str:
-    """Two gates, in order.
+    """Three gates, in order.
 
     1. Policy-mandated escalation (security, human requested, repeat contact) — a
        deterministic check that fires regardless of retrieval score.
-    2. The confidence gate: below threshold the question is out of scope for our
-       policy corpus, so we escalate rather than let the model improvise."""
+    2. Good retrieval — answer it.
+    3. Weak retrieval. This used to escalate unconditionally, which quietly refused
+       service to every naturally-phrased account request: "I was charged for
+       something I did not order" retrieves at 0.31, because the policy corpus has
+       nothing about one specific customer's charges. An account request goes to the
+       agent anyway — the tools enforce identity, tier, contract and amount rules on
+       their own, and _build_prompt tells the model not to state uncited policy. Only
+       a turn that is neither policy-grounded nor about the account is out of scope.
+    """
     if state.get("escalation_kind"):
         return "escalate"
-    return "agent" if state.get("grounded") else "escalate"
+    if state.get("grounded"):
+        return "agent"
+    return "agent" if state.get("action_intent") else "escalate"
 
 
 async def escalate(state: AgentState) -> dict:
@@ -211,11 +269,28 @@ async def escalate(state: AgentState) -> dict:
         msg = ("I don't have a grounded answer for that in our support policies, so I'm "
                "escalating you to a human specialist who can help. You'll keep this session.")
     await emit({"type": "step", "node": "escalate", "status": "running"})
-    await emit({"type": "escalation", "reason": reason, "kind": kind or "out_of_scope"})
+
+    # Every escalation gets a reference the customer can quote and a human can look up.
+    # Minted here, not by the model: a handoff reference that the LLM might forget to
+    # create — or might make up — is worse than none at all.
+    ticket_ref = None
+    try:
+        ticket = await get_persistence().create_ticket(
+            new_ticket_ref(), state.get("session_id"), None,
+            (state.get("user_message") or "Escalation")[:200], kind or "out_of_scope")
+        ticket_ref = ticket["ref"]
+        msg = f"{msg.strip()} Your reference is {ticket_ref} — quote it and the next "
+        msg += "person will see this whole conversation."
+    except Exception as e:  # noqa: BLE001 - bookkeeping must never block the handoff
+        log.warning("escalation ticket could not be created: %s", e)
+
+    await emit({"type": "escalation", "reason": reason,
+                "kind": kind or "out_of_scope", "ticket_ref": ticket_ref})
     for word in msg.split(" "):
         await emit({"type": "token", "text": word + " "})
     return {"escalated": True, "escalation_reason": reason,
-            "escalation_kind": kind or "out_of_scope", "answer": msg.strip()}
+            "escalation_kind": kind or "out_of_scope", "ticket_ref": ticket_ref,
+            "answer": msg.strip()}
 
 
 async def agent(state: AgentState) -> dict:
@@ -310,7 +385,13 @@ async def run_tools(state: AgentState) -> dict:
             status, result, err = "error", {"error": f"unknown tool '{fn}'"}, f"unknown tool '{fn}'"
         else:
             try:
-                out = await TOOLS[fn](**args)
+                call_args = dict(args)
+                if fn in SESSION_AWARE:
+                    # Server-injected. Popped first so a model that hallucinates a
+                    # session_id cannot bind or read another conversation's account.
+                    call_args.pop("session_id", None)
+                    call_args["session_id"] = state.get("session_id")
+                out = await TOOLS[fn](**call_args)
                 status, result, err = "ok", out.get("result", out), None
             except ToolUnavailable as e:        # transient → degrade gracefully
                 status, result, err = "error", {"error": str(e), "retryable": True}, str(e)
@@ -365,6 +446,7 @@ def _final_event(state: dict, latency_ms: int) -> dict:
         "type": "final",
         "answer": state.get("answer", ""),
         "escalated": state.get("escalated", False),
+        "ticket_ref": state.get("ticket_ref"),
         "grounded": state.get("grounded", False),
         "max_score": state.get("max_score", 0.0),
         "citations": state.get("citations", []),

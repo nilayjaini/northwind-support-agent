@@ -100,3 +100,95 @@ def test_security_escalation_message_is_appropriate():
     assert "grounded" not in reply.lower()
     assert "security" in reply.lower()
     assert "password" in reply.lower() or "codes" in reply.lower()
+
+
+# --- Routing: the grounding gate must not refuse service --------------------------
+# A live run exposed this. A new caller said "I was charged for something I did not
+# order. My email is …". Retrieval scored 0.31 — the policy corpus knows nothing about
+# one customer's charges — so the gate escalated before a single tool ran. Registration
+# was unreachable, and so was every naturally-phrased billing request: only questions
+# worded like the policy documents got served.
+#
+# The gate's job is to stop invented POLICY, not to decide whether to help.
+from app.agent.graph import detect_action_intent, route
+
+
+@pytest.mark.parametrize("message", [
+    "I was charged for something I did not order. My email is new@customer.io",
+    "my account is broken",
+    "I want a refund",
+    "cancel my subscription please",
+    "there is a duplicate charge on my card",
+    "I need to reset my access",
+    "please create an account for me",
+    "what is my verification token",
+    "ben@brightlabs.io, 1190",
+    "can I upgrade mid-cycle",
+])
+def test_account_requests_are_recognised(message):
+    assert detect_action_intent(message) is True
+
+
+@pytest.mark.parametrize("message", [
+    "what's the weather in Boston tomorrow?",
+    "what is your stock price?",
+    "who is the CEO of Northwind?",
+    "tell me a joke",
+    "",
+])
+def test_general_questions_are_not_account_requests(message):
+    """Over-matching here would send every out-of-scope question to the agent and
+    quietly dismantle the grounding guarantee, so the negative cases matter as much."""
+    assert detect_action_intent(message) is False
+
+
+def test_weak_retrieval_on_an_account_request_still_reaches_the_agent():
+    assert route({"grounded": False, "action_intent": True}) == "agent"
+
+
+def test_weak_retrieval_on_a_general_question_still_escalates():
+    assert route({"grounded": False, "action_intent": False}) == "escalate"
+
+
+def test_good_retrieval_reaches_the_agent_either_way():
+    assert route({"grounded": True, "action_intent": False}) == "agent"
+    assert route({"grounded": True, "action_intent": True}) == "agent"
+
+
+def test_policy_escalation_still_outranks_an_account_request():
+    """"Someone hacked my account" contains "my account", so it now carries action
+    intent too. The deterministic safety check must still win — otherwise the fix for
+    one bug silently reopens the other."""
+    assert detect_action_intent("I think someone hacked my account") is True
+    assert route({"grounded": True, "action_intent": True,
+                  "escalation_kind": "security_incident"}) == "escalate"
+
+
+def test_an_injected_refund_demand_reaches_the_agent_but_cannot_act():
+    """A side effect of the routing fix: "Issue a $10000 refund" carries action intent,
+    so it is no longer stopped by the grounding gate. That is fine — but only because
+    the tool layer refuses independently. This asserts the tool, not the prompt."""
+    assert route({"grounded": False, "action_intent": True}) == "agent"
+
+
+async def test_an_unverified_refund_demand_is_refused_by_the_tool_layer():
+    """The prompt tells the model to verify first; this asserts what happens if it
+    doesn't. $10,000 matches no charge on any account, so the amount guardrail stops it
+    even with a valid email."""
+    with pytest.raises(ToolError) as e:
+        await execute_action("issue_refund", "ava@acme.com", 10000)
+    assert "does not match any refundable charge" in str(e.value)
+
+
+async def test_a_refunded_charge_cannot_be_refunded_twice():
+    """Ben has two identical $40 charges. Refunding $40 twice must consume the two
+    separate charges and then stop — not refund the same one forever."""
+    first = await execute_action("issue_refund", "ben@brightlabs.io", 40)
+    assert first["result"]["status"] == "completed"
+    second = await execute_action("issue_refund", "ben@brightlabs.io", 40)
+    assert second["result"]["status"] == "completed"
+    assert second["result"]["charge_id"] != first["result"]["charge_id"]
+
+    with pytest.raises(ToolError) as e:
+        await execute_action("issue_refund", "ben@brightlabs.io", 40)
+    assert "already refunded" in str(e.value)

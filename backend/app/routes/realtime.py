@@ -15,6 +15,7 @@ interfaces.
 API note: this targets the GA Realtime API (`POST /v1/realtime/client_secrets`, model
 `gpt-realtime`). The older `/v1/realtime/sessions` endpoint now 404s."""
 from __future__ import annotations
+import logging
 import time
 
 import httpx
@@ -24,12 +25,15 @@ from app.config import get_settings
 from app.schemas import (ToolCallRequest, RealtimeSessionRequest,
                          RealtimeSessionResponse, RealtimeTranscriptRequest,
                          RealtimeTraceRequest)
-from app.agent.tools import TOOLS, TOOL_SPECS, ToolError, ToolUnavailable
+from app.agent.tools import TOOLS, TOOL_SPECS, SESSION_AWARE, ToolError, ToolUnavailable
 from app.agent.graph import SYSTEM_PROMPT
 from app.llm import estimate_realtime_cost
 from app.rag.store import get_store
 from app.memory import MEMORY
 from app.observability import TRACES
+from app.persistence import get_persistence
+
+log = logging.getLogger("support.realtime")
 
 settings = get_settings()
 router = APIRouter(tags=["realtime"])
@@ -66,7 +70,8 @@ VOICE_STYLE = """
 You are SPEAKING OUT LOUD on a phone-style call. Therefore:
 - Keep every reply to one or two short sentences. No lists, no markdown, no URLs.
 - Say numbers and money the way a person speaks them ("forty dollars", "R F eight one seven").
-- Read a confirmation code back slowly, character by character.
+- Read a confirmation code, verification token or ticket reference back slowly,
+  character by character, then repeat it once.
 - If the customer interrupts, stop immediately and listen. Never talk over them.
 - Speech-to-text garbles spelled-out emails. If verify_identity reports no such
   account, do NOT dead-end: read back what you heard, ask them to repeat just the part
@@ -179,7 +184,13 @@ async def run_tool(req: ToolCallRequest):
             }
             status, error = "ok", None
         elif req.name in TOOLS:
-            out = await TOOLS[req.name](**req.arguments)
+            call_args = dict(req.arguments)
+            if req.name in SESSION_AWARE:
+                # Server-injected from the request body, not from the model's arguments,
+                # so a voice turn cannot bind a different session's account.
+                call_args.pop("session_id", None)
+                call_args["session_id"] = req.session_id
+            out = await TOOLS[req.name](**call_args)
             result, status, error = out.get("result", out), "ok", None
         else:
             result, status, error = {"error": f"unknown tool '{req.name}'"}, "error", f"unknown tool '{req.name}'"
@@ -236,6 +247,10 @@ async def record_voice_trace(req: RealtimeTraceRequest):
         },
     }
     TRACES.record(req.session_id, trace)
+    try:
+        await get_persistence().record_trace(req.session_id, trace, "voice")
+    except Exception as e:  # noqa: BLE001 - the call is already over; don't fail it
+        log.warning("persisting voice trace failed: %s", e)
     return trace
 
 
@@ -248,6 +263,13 @@ async def sync_transcript(req: RealtimeTranscriptRequest):
     per-turn writes arrive out of order and scramble the conversation. The client is
     the only party that knows the true order, so it owns it; this endpoint replaces
     the current call's turns, making repeated syncs idempotent."""
-    turns = [{"role": t.role, "content": t.text} for t in req.turns]
+    turns = [{"role": t.role, "content": t.text} for t in req.turns
+             if t.role in ("user", "assistant") and (t.text or "").strip()]
     total = await MEMORY.sync_voice(req.session_id, turns)
+    try:
+        # Same replace-the-trailing-run rule as the in-process window, so the durable
+        # transcript and the prompt window never disagree about the call.
+        await get_persistence().replace_voice_messages(req.session_id, turns)
+    except Exception as e:  # noqa: BLE001
+        log.warning("persisting voice transcript failed: %s", e)
     return {"ok": True, "voice_turns": len(turns), "session_turns": total}

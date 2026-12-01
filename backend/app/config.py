@@ -48,6 +48,12 @@ class Settings(BaseSettings):
     # graceful handling of tool failures, rate limits and timeouts — this lets us show it.
     fault_injection_rate: float = 0.0
 
+    # --- Admin console ---
+    # Shared bearer token for /admin/*. There is deliberately NO default: when this is
+    # empty every admin route returns 404, so a deploy that forgets to set it exposes
+    # nothing. This is demo-grade gating, not authentication — see README.
+    admin_token: str = ""
+
     # --- App ---
     cors_origins: str = "http://localhost:3000"
     environment: str = "development"

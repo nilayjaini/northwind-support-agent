@@ -15,6 +15,7 @@ from app.schemas import ChatRequest
 from app.agent.graph import stream_run
 from app.memory import MEMORY
 from app.observability import TRACES
+from app.persistence import get_persistence
 
 log = logging.getLogger("support.chat")
 router = APIRouter(tags=["chat"])
@@ -26,6 +27,11 @@ async def chat_stream(req: ChatRequest):
     # prior context exactly once (the current message is added by the graph itself).
     history = await MEMORY.history(req.session_id)
     await MEMORY.append(req.session_id, "user", req.message)
+    db = get_persistence()
+    try:
+        await db.record_message(req.session_id, "user", req.message, "chat")
+    except Exception as e:  # noqa: BLE001 - see the note in the finally block below
+        log.warning("persisting user message failed: %s", e)
 
     async def event_gen():
         final = None
@@ -41,8 +47,9 @@ async def chat_stream(req: ChatRequest):
                                        "recoverable": False})}
         finally:
             if final:
-                await MEMORY.append(req.session_id, "assistant", final.get("answer", ""))
-                TRACES.record(req.session_id, {
+                answer = final.get("answer", "")
+                await MEMORY.append(req.session_id, "assistant", answer)
+                trace = {
                     "message": req.message,
                     "answer": final.get("answer", ""),
                     "grounded": final.get("grounded", False),
@@ -55,7 +62,18 @@ async def chat_stream(req: ChatRequest):
                     "citations": final.get("citations", []),
                     "latency_ms": final.get("latency_ms", 0),
                     "usage": final.get("usage", {}),
-                })
+                    "ticket_ref": final.get("ticket_ref"),
+                }
+                TRACES.record(req.session_id, trace)
+                # Durable copy. Wrapped because a persistence outage must not turn a
+                # successful answer into a failed request — the customer already has
+                # their reply; losing the audit row is the lesser harm, and it is
+                # logged so it is not silent.
+                try:
+                    await db.record_message(req.session_id, "assistant", answer, "chat")
+                    await db.record_trace(req.session_id, trace, "chat")
+                except Exception as e:  # noqa: BLE001
+                    log.warning("persisting chat turn failed: %s", e)
             yield {"event": "done", "data": "{}"}
 
     return EventSourceResponse(event_gen())

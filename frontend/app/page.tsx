@@ -8,11 +8,14 @@ import { Composer } from "@/components/Composer";
 import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
 import { VoicePanel } from "@/components/VoicePanel";
 import { useVoice } from "@/lib/useVoice";
+import { loadSessionId, newSessionId } from "@/lib/session";
 
 export default function Home() {
-  const [sessionId] = useState(() =>
-    typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
-  );
+  // Resolved in an effect, not during render: localStorage doesn't exist on the
+  // server, and reading it in the initial state would cause a hydration mismatch.
+  // Until it resolves the hooks below receive "", which they treat as "do nothing".
+  const [sessionId, setSessionId] = useState("");
+  useEffect(() => setSessionId(loadSessionId() ?? ""), []);
   const { messages, draft, live, isStreaming, error, send, stop, reset, refreshHistory } =
     useChat(sessionId);
   // Voice and chat share one session id. When a call ends we pull the transcript back
@@ -62,7 +65,7 @@ export default function Home() {
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             onClick={voice.toggle}
-            disabled={isStreaming}
+            disabled={isStreaming || !sessionId}
             title={voice.active ? "End the voice call" : "Talk to the agent"}
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition disabled:opacity-40 ${
               voice.active
@@ -85,11 +88,15 @@ export default function Home() {
             </button>
           ) : (
             <button
-              onClick={reset}
+              onClick={() => {
+                void reset();
+                setSessionId(newSessionId());
+              }}
               disabled={messages.length === 0}
+              title="Start a new conversation. The previous transcript stays in the support record."
               className="rounded-lg border border-ink-700 px-2.5 py-1.5 text-xs text-ink-300 transition hover:border-ink-500 disabled:opacity-40"
             >
-              Reset
+              New session
             </button>
           )}
 
@@ -128,6 +135,9 @@ export default function Home() {
                     Try a suggestion below, then open{" "}
                     <span className="text-ink-400">Observability</span> to see the prompt traces,
                     tool calls and cost behind the answer.
+                  </p>
+                  <p className="mx-auto mt-2 max-w-md text-xs text-ink-500">
+                    This conversation is remembered across refreshes, and across chat and voice.
                   </p>
                 </div>
               )}

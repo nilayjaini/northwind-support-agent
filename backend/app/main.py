@@ -8,13 +8,25 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.rag.store import ingest_kb, get_store, MemoryStore
-from app.routes import chat, realtime, observability
+from app.agent.tools import seed_directory
+from app.persistence import get_persistence
+from app.routes import chat, realtime, observability, admin
 
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Create the persistence tables and load the four demo accounts. Idempotent, so a
+    # restart neither duplicates them nor resets state a reviewer already changed
+    # (a refund issued before the restart stays issued).
+    try:
+        n = await seed_directory()
+        db = get_persistence()
+        print(f"\u2713 directory ready on {db.kind} ({n} seed account(s) written)")
+    except Exception as e:  # noqa: BLE001 - never block boot on the datastore
+        print(f"\u26a0 persistence unavailable, continuing without it: {e}")
+
     # In-memory store needs warming each boot; pgvector persists, so ingest via the
     # script instead (avoids re-embedding on every deploy).
     if isinstance(get_store(), MemoryStore):
@@ -35,9 +47,13 @@ app.add_middleware(
 app.include_router(chat.router)
 app.include_router(realtime.router)
 app.include_router(observability.router)
+app.include_router(admin.router)
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok", "environment": settings.environment,
-            "store": type(get_store()).__name__, "provider": settings.llm_provider}
+            "store": type(get_store()).__name__, "provider": settings.llm_provider,
+            "persistence": get_persistence().kind,
+            # Whether the console is reachable — never the token itself.
+            "admin_console": bool((settings.admin_token or "").strip())}

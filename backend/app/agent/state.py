@@ -43,7 +43,8 @@ class AgentState(TypedDict, total=False):
     # --- Retrieval ---
     citations: list[Citation]
     max_score: float
-    grounded: bool                          # cleared the confidence threshold?
+    grounded: bool
+    action_intent: bool                     # this turn is about the caller's account                          # cleared the confidence threshold?
 
     # --- Orchestration ---
     # Control key: tool calls the model just requested, consumed by the tools node.
@@ -60,6 +61,7 @@ class AgentState(TypedDict, total=False):
     escalation_reason: str | None
     escalation_kind: str | None             # out_of_scope | security_incident | ...
     escalation_message: str | None          # customer-facing wording for that kind
+    ticket_ref: str | None                  # handoff reference, minted by escalate()
 
     # --- Observability ---
     prompt_tokens: int
