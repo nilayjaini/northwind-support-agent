@@ -6,6 +6,16 @@ over a LangGraph state machine, and first-class **resilience + observability**.
 
 Built for the Loopp AI Engineer technical assessment.
 
+**Live demo:** <https://northwind-support-agent-verae.vercel.app>
+**API:** <https://northwind-support-api.onrender.com/health>
+
+Both run on free tiers, so the API sleeps after ~15 minutes idle — the first request
+can take ~50s to wake it. Everything after that is normal speed.
+
+Try `ben@brightlabs.io` with token `1190` (Pro, two duplicate $40 charges), or just
+describe a problem and give an address that isn't on file — the agent will register
+you and issue a token and a ticket reference.
+
 ---
 
 ## What it does
