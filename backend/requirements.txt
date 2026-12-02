@@ -9,6 +9,13 @@ numpy==2.2.0
 openai==1.57.4
 anthropic==0.40.0
 langgraph==0.2.53
+# Pinned to match langgraph 0.2.53. langchain-core 0.3.85 added an
+# `allowed_objects` allowlist to load()/loads() and warns when a caller omits
+# it; langgraph 0.2.53's checkpoint serialiser predates the parameter, so with
+# a floating core every run emitted a PendingDeprecationWarning that no
+# application code could silence. Pinning the matching pair fixes it at the
+# source. Revisit together when upgrading langgraph.
+langchain-core==0.3.84
 asyncpg==0.30.0
 pytest==8.3.4
 pytest-asyncio==0.24.0

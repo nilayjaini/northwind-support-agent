@@ -17,8 +17,6 @@ from app.agent import graph as G
 from app.agent.state import AgentState
 from app.llm import StreamTurn
 
-pytestmark = pytest.mark.asyncio
-
 
 def _call(name: str, args: dict, cid: str = "call_1") -> dict:
     return {"id": cid, "type": "function",
