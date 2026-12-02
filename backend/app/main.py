@@ -1,5 +1,5 @@
-"""FastAPI entrypoint. Mounts chat (SSE), realtime (voice), and observability routes,
-and warms the vector index on startup when using the in-memory store."""
+"""FastAPI entrypoint. Mounts chat (SSE), realtime (voice), observability and admin
+routes, and warms the vector index on startup if it is empty."""
 from __future__ import annotations
 from contextlib import asynccontextmanager
 
@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.rag.store import ingest_kb, get_store, MemoryStore
+from app.rag.store import ingest_kb, get_store
 from app.agent.tools import seed_directory
 from app.persistence import get_persistence
 from app.routes import chat, realtime, observability, admin
@@ -27,14 +27,30 @@ async def lifespan(app: FastAPI):
     except Exception as e:  # noqa: BLE001 - never block boot on the datastore
         print(f"\u26a0 persistence unavailable, continuing without it: {e}")
 
-    # In-memory store needs warming each boot; pgvector persists, so ingest via the
-    # script instead (avoids re-embedding on every deploy).
-    if isinstance(get_store(), MemoryStore):
-        try:
+    # Warm the vector index if, and only if, it is empty.
+    #
+    # This used to warm the in-memory store and skip pgvector entirely, on the reasoning
+    # that pgvector persists so a deploy shouldn't re-embed the corpus. The reasoning was
+    # right; the conclusion was a silent, total failure. Setting DATABASE_URL selects
+    # pgvector, so on a real deploy *nothing* ingested: kb_chunks stayed empty, every
+    # search returned zero rows, max_score was always 0, and not one answer could be
+    # grounded. /health still said "ok". Nothing in the logs said otherwise.
+    #
+    # Asking the store how many chunks it holds gets both properties at once: the first
+    # boot against an empty database ingests, and every later boot costs one SELECT
+    # instead of re-embedding a corpus that is already indexed. The in-memory store
+    # reports 0 on a fresh process, so it warms every boot exactly as before — one code
+    # path now, no backend-specific branch to get wrong again.
+    try:
+        store = get_store()
+        existing = await store.count()
+        if existing:
+            print(f"✓ vector index already holds {existing} chunks ({type(store).__name__})")
+        else:
             n = await ingest_kb()
-            print(f"✓ warmed in-memory vector index with {n} chunks")
-        except Exception as e:  # don't crash the app if embeddings are unavailable at boot
-            print(f"⚠ KB warm-up skipped: {e}")
+            print(f"✓ ingested {n} chunks into {type(store).__name__}")
+    except Exception as e:  # don't crash the app if embeddings are unavailable at boot
+        print(f"⚠ KB warm-up skipped: {e}")
     yield
 
 

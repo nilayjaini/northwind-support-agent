@@ -18,10 +18,17 @@ services:
       - key: CORS_ORIGINS
         sync: false            # your Vercel URL, e.g. https://your-app.vercel.app
       - key: DATABASE_URL
-        sync: false            # Supabase/Postgres DSN. Holds BOTH the pgvector index
-                               # and the conversation record. Empty = in-memory, which
-                               # means transcripts are lost on every restart — and
-                               # Render restarts free instances, so set it.
+        fromDatabase:          # Wired automatically from the database declared below.
+          name: northwind-support-db
+          property: connectionString
+                               # Deliberately NOT `sync: false`. This holds both the
+                               # pgvector index and the conversation record, and an
+                               # empty value silently falls back to in-memory: the API
+                               # still reports healthy while every transcript is lost
+                               # on restart, and Render restarts free instances. A
+                               # setting whose only failure mode is silent is the wrong
+                               # thing to leave to someone remembering a dashboard
+                               # field, so the blueprint supplies it.
       - key: ADMIN_TOKEN
         generateValue: true    # operator console at /admin. Read it from the Render
                                # dashboard. If unset, /admin/* returns 404.
@@ -41,3 +48,16 @@ services:
         value: "0.35"
       - key: FAULT_INJECTION_RATE
         value: "0"
+
+# The free plan expires 30 days after creation (14 more days before the data goes),
+# which is fine for an assessment and not for anything real. Moving to a paid instance
+# or an external DSN is a one-line change here, because nothing in the app knows which
+# Postgres it is talking to.
+databases:
+  - name: northwind-support-db
+    plan: free
+    postgresMajorVersion: "16"
+    # No external IPs. The web service reaches it on Render's internal network, and the
+    # app builds its own schema and index on first boot, so nothing needs to connect
+    # from outside. Render's dashboard shell is still available for a look inside.
+    ipAllowList: []

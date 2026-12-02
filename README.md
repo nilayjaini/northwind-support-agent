@@ -145,19 +145,22 @@ trip were each verified against the live API rather than assumed.
 
 ## Deploying
 
-Two services. Both free tiers are enough for a demo.
+Two services and a database. Free tiers throughout.
 
 **1. Backend → Render** (blueprint committed as `render.yaml`)
 
-New ▸ Blueprint ▸ point at this repo. Render reads `render.yaml` and builds
-`backend/Dockerfile`. Then set the secrets it marks `sync: false`:
+New ▸ Blueprint ▸ point at this repo. Render reads `render.yaml`, builds
+`backend/Dockerfile`, creates the Postgres instance declared there, and wires
+`DATABASE_URL` into the service itself. Then set what it marks `sync: false`:
 
 | Variable | Value |
 |---|---|
-| `OPENAI_API_KEY` | your key |
+| `OPENAI_API_KEY` | your key — the only required secret |
 | `CORS_ORIGINS` | your Vercel URL, e.g. `https://your-app.vercel.app` |
 | `ANTHROPIC_API_KEY` | optional — enables cross-provider failover |
-| `DATABASE_URL` | optional — Supabase pgvector DSN. Empty = in-memory |
+
+`ADMIN_TOKEN` is `generateValue: true`, so Render mints it; read it from the dashboard
+to open `/admin`. `DATABASE_URL` is **not** in that table on purpose — see below.
 
 **2. Frontend → Vercel**
 
@@ -167,9 +170,43 @@ Import the repo, set **Root Directory** to `frontend`, and add one env var:
 NEXT_PUBLIC_API_BASE=https://your-api.onrender.com
 ```
 
-Then redeploy the backend with `CORS_ORIGINS` set to the Vercel URL it gave you.
+Vercel gives you a URL only once it has deployed, and the backend needs that URL to
+allow the origin — so the ordering is genuinely circular: deploy the backend, deploy
+the frontend against it, then set `CORS_ORIGINS` on the backend and let it redeploy.
 
-**3. If using Supabase pgvector**, seed the index once after setting `DATABASE_URL`:
+**That is the whole deploy.** There is no seeding step: the app builds its own schema
+and embeds the corpus on first boot.
+
+### Why `DATABASE_URL` is wired by the blueprint, not by hand
+
+It used to be `sync: false`, a dashboard field. Two things made that the wrong call,
+and both of them are the same mistake — a failure with no symptom.
+
+`DATABASE_URL` holds the pgvector index *and* the conversation record. Leave it empty
+and the app falls back to in-memory: `/health` still answers `ok`, chat still streams,
+and every transcript is destroyed on the next restart — which Render does routinely to
+free instances. A deploy that forgets one field looks completely fine.
+
+Worse, warm-up was keyed on the backend type:
+
+```python
+if isinstance(get_store(), MemoryStore):   # the bug
+    await ingest_kb()
+```
+
+Setting `DATABASE_URL` is exactly what makes that false. On a real deploy nothing ever
+ingested: `kb_chunks` stayed empty, every search returned zero rows, `max_score` was
+always `0`, and not one answer could be grounded. No crash, no error log, a healthy
+`/health` — just an agent that had quietly lost its knowledge base.
+
+Boot now asks the store how many chunks it holds and ingests if the answer is zero.
+One code path for both backends, so there is no backend-specific branch to get wrong;
+a first boot indexes, and every restart after it costs a single `SELECT` instead of
+re-embedding a corpus that is already there. `tests/test_boot.py` asserts the
+behaviour rather than the branch, and all three cases fail against the code above.
+
+Re-indexing after the KB files change is the one case boot can't infer — a non-empty
+table looks identical to an up-to-date one — so that stays explicit:
 
 ```bash
 cd backend && DATABASE_URL='postgresql://...' python -m app.ingest
@@ -181,12 +218,16 @@ cd backend && DATABASE_URL='postgresql://...' python -m app.ingest
   on the Vercel domain (or `localhost`, which browsers treat as secure).
 - **Render's free tier sleeps** after ~15 minutes idle and takes ~50s to wake. Wake the
   backend before recording a demo, or use a paid instance.
-- **Single worker, on purpose.** Session memory and the in-memory index are
-  process-local. Scaling horizontally means moving memory to Redis and retrieval to
-  pgvector first — both are already behind interfaces that make it a config change,
-  not a rewrite.
-- **Cold starts re-embed the KB** (22 chunks, a fraction of a cent). Setting
-  `DATABASE_URL` removes that by persisting vectors in Postgres.
+- **Render's free Postgres expires 30 days after creation.** Fine for an assessment,
+  not for anything real. Moving to a paid instance or an external DSN is a one-line
+  change in `render.yaml`, because no application code knows which Postgres it is on.
+- **Single worker, on purpose.** The prompt window is process-local even though the
+  durable record is not, so two workers would each hold their own window over the same
+  shared transcript. Scaling horizontally means moving that window to Redis — behind
+  the same interface, so a config change rather than a rewrite.
+- **`ipAllowList: []`** on the database: no external connections. The service reaches
+  it on Render's internal network and the app builds its own schema, so nothing needs
+  to dial in from outside. Opening it is a deliberate edit, not the default.
 
 ## Unknown callers, and the operator console
 
@@ -333,11 +374,11 @@ blocked as specified.
 ## Testing
 
 ```bash
-cd backend  && pytest -q      # 152 tests (134 offline + 18 Postgres integration)
+cd backend  && pytest -q      # 172 tests (154 offline + 18 Postgres integration)
 cd frontend && npm test       # 33 tests — SSE framing, turn reduction, session id
 ```
 
-The 134 offline backend tests and all 33 frontend tests run with no network and no API
+The 154 offline backend tests and all 33 frontend tests run with no network and no API
 key: the LLM, the vector store and the SSE transport are stubbed, so every
 orchestration path, guardrail and failure mode is deterministic. The 18 integration
 tests skip unless a database is reachable (`docker compose up -d`), and clean up the
@@ -352,7 +393,19 @@ a window function, which is the kind of query that is easy to write, easy to bel
 and wrong. If the two ever diverge, the local demo and the deployed app tell different
 stories about the same conversation.
 
-**Four bugs shipped here before these suites existed, and all four are now pinned:**
+`test_edge_cases.py` is separate from the happy-path suites on purpose: it pins
+decisions that are *currently correct but silently breakable*. Email identity is
+case- and whitespace-insensitive, which matters because the account-takeover guard is
+an existence check — make lookup case-sensitive and `AVA@ACME.COM` reads as "no such
+account", so the guard hands a working credential for someone else's account, and the
+bypass looks like a successful registration rather than an error. Reference codes omit
+O/0, I/1 and S/5 because they are read aloud on calls; re-rolling that alphabet for
+"more entropy" would reintroduce *"was that an O or a zero?"* with nothing failing. It
+also documents one race it cannot fix on Postgres — see the docstring on
+`test_concurrent_registration_of_one_email_yields_one_account`, which names the
+insert-if-absent fix instead of leaving the gap implied.
+
+**Five bugs shipped here before these suites existed, and all five are now pinned:**
 
 1. **`AgentState` did not declare `pending_tool_calls`.** LangGraph filters node output
    against the state schema and silently drops unknown keys, so the tools node received
@@ -383,13 +436,27 @@ stories about the same conversation.
    score answers "can I state this policy?", and using it to answer "should I help?"
    silently narrows the product to whoever phrases things like the documentation.*
 
+5. **Boot warmed the vector index only for the in-memory backend.** The check was
+   `if isinstance(get_store(), MemoryStore): await ingest_kb()` — and setting
+   `DATABASE_URL` is precisely what makes that false. Every real deploy would have come
+   up with an empty `kb_chunks`: searches returning zero rows, `max_score` pinned at 0,
+   not one answer groundable, and `/health` still reporting `ok`. A manual
+   `python -m app.ingest` existed, so the deploy's correctness rested on someone
+   remembering to run it against the production DSN — which `ipAllowList: []` makes
+   impossible from a laptop anyway. Boot now asks the store for a row count and ingests
+   when it is zero: one path for both backends, a cheap `SELECT` on restart.
+   *Lesson: branching on which backend you have duplicates the decision for every
+   backend you add; asking the backend a question keeps one. And the most dangerous
+   deploy setting is the one whose only failure mode is silence.*
+
 Consequently the stream→UI reduction lives in `lib/turn.ts` as a pure, tested unit
 rather than inline in a React hook, frame parsing lives in `lib/sse.ts`, the two vector
 backends are asserted to rank identically, and the two persistence backends are
 asserted to agree.
 
-Bugs 1, 2 and 4 were all found by **running the real shipped client modules against a
-live backend** (`scratchpad` harnesses driving `api.ts` / `turn.ts`), not by unit tests.
+Bugs 1, 2 and 4 were found by **running the real shipped client modules against a
+live backend**, and bug 5 by walking the deploy as if it were real rather than trusting
+that it would work (`scratchpad` harnesses driving `api.ts` / `turn.ts`), not by unit tests.
 Unit tests pin a bug once you know it exists; they are not how you find out that the
 product refuses to serve a new customer.
 
@@ -474,8 +541,8 @@ npm run dev                         # http://localhost:3000
 With `DATABASE_URL` left empty everything runs in memory, so a reviewer can clone and
 run with just an `OPENAI_API_KEY` — the vector index warms on startup and the four demo
 accounts are seeded. Point `DATABASE_URL` at Postgres (`docker compose up -d` gives you
-one) and the same code path persists conversations, traces, customers and tickets, then
-`python -m app.ingest` seeds the vector index once.
+one) and the same code path persists conversations, traces, customers and tickets —
+and the index still warms itself on first boot, so there is no extra step either way.
 
 Set `ADMIN_TOKEN` to open the operator console at <http://localhost:3000/admin>. Leave
 it empty and `/admin/*` returns 404.

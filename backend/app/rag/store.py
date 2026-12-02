@@ -83,6 +83,10 @@ class MemoryStore:
         self._matrix = np.array(embeddings, dtype=np.float32)
         return len(chunks)
 
+    async def count(self) -> int:
+        """Always 0 on a fresh process: this store lives and dies with the process."""
+        return len(self._chunks)
+
     async def search(self, query: str, k: int | None = None) -> list[dict]:
         k = k or settings.retrieval_k
         if self._matrix is None:
@@ -150,6 +154,17 @@ class PgVectorStore:
             await con.execute(
                 f"CREATE INDEX kb_chunks_embedding_idx ON kb_chunks "
                 f"USING ivfflat (embedding vector_cosine_ops) WITH (lists = {lists});")
+
+    async def count(self) -> int:
+        """How many chunks are already indexed.
+
+        This is what makes a deploy self-healing: the caller embeds the corpus only
+        when the table is empty, so a restart costs one cheap SELECT instead of
+        re-embedding (and re-paying for) a corpus that is already there.
+        """
+        pool = await self._ensure()
+        async with pool.acquire() as con:
+            return int(await con.fetchval("SELECT count(*) FROM kb_chunks;"))
 
     async def ingest(self, chunks: list[Chunk]) -> int:
         pool = await self._ensure()

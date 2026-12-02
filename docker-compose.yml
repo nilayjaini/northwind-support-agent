@@ -1,6 +1,7 @@
 # Local pgvector Postgres for a production-like run.
 #   docker compose up -d
-#   DATABASE_URL=postgresql://postgres:postgres@localhost:5432/support python -m app.ingest
+#   DATABASE_URL=postgresql://postgres:postgres@localhost:5432/support uvicorn app.main:app
+# The schema and the vector index build themselves on first boot.
 # Leave DATABASE_URL unset to use the in-memory store instead (no Docker needed).
 services:
   db:
