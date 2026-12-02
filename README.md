@@ -384,11 +384,11 @@ blocked as specified.
 ## Testing
 
 ```bash
-cd backend  && pytest -q      # 172 tests (154 offline + 18 Postgres integration)
+cd backend  && pytest -q      # 184 tests (166 offline + 18 Postgres integration)
 cd frontend && npm test       # 33 tests — SSE framing, turn reduction, session id
 ```
 
-The 154 offline backend tests and all 33 frontend tests run with no network and no API
+The 166 offline backend tests and all 33 frontend tests run with no network and no API
 key: the LLM, the vector store and the SSE transport are stubbed, so every
 orchestration path, guardrail and failure mode is deterministic. The 18 integration
 tests skip unless a database is reachable (`docker compose up -d`), and clean up the
@@ -528,9 +528,20 @@ them per turn, so you can see what the model actually saw — not a reconstructi
 - **Confidence gate on retrieval.** The top cosine score must clear
   `CONFIDENCE_THRESHOLD`; below it the agent escalates rather than answering unsupported.
   Trade-off: a too-high threshold over-escalates — tuned against an eval set.
-- **Heading-aware chunking.** Support policies are heading-structured, so chunks are split
-  on headings then packed to ~800 chars with 120-char overlap. This keeps one rule per
-  chunk, which is what makes the confidence signal trustworthy.
+- **Heading-aware chunking.** Support policies are heading-structured, so the corpus is
+  split on Markdown headings (`#` through `######`) with a lookahead that keeps each
+  heading attached to its body. One heading is one rule, and one-rule-per-chunk is what
+  makes the max-cosine confidence gate meaningful: the score then measures whether a
+  coherent rule matched, not whether a fragment did. Sections longer than `max_chars`
+  (800) fall back to paragraph packing with a 120-char overlap — a safety net for a larger
+  KB, not something this corpus exercises: all 22 sections fit, median 246 chars and
+  longest 558, so the packing branch has never run on the shipped KB.
+  *Known limitation:* a document title immediately followed by another heading becomes its
+  own near-empty chunk — 3 of the 22 are bare titles like `# Billing & Refunds Policy`.
+  Those embed as pure topic keywords, so one can outrank real prose and spend a slot of
+  `RETRIEVAL_K` (4) on a string the model already has. The fix is two lines — skip
+  single-line heading-only sections, or fold a title into the next — but it changes the
+  index and needs a production re-ingest, so it is deliberately not shipped mid-assessment.
 - **OpenAI Realtime for voice.** Native STT→reason→TTS with built-in interruption and
   the *same* function-calling tools as chat — rather than stitching STT+LLM+TTS by hand.
   Trade-off: OpenAI-coupled for voice; chat/RAG stay provider-agnostic with Anthropic fallback.
@@ -604,9 +615,10 @@ backend/
     persistence.py       durable record: Postgres / in-memory, one interface
     routes/              chat (SSE), realtime (voice), observability, admin
     main.py              FastAPI app
-  scripts/reset_demo.sql clear transcripts before a walkthrough
+  scripts/reset_demo.*   clear transcripts + un-refund seeds before a walkthrough
+                         (.sql, or .py to run it through asyncpg without psql)
   kb/                    seed support policies (the RAG corpus)
-  tests/                 79 tests: chunking, tool + refund guardrails,
+  tests/                 184 tests: chunking, tool + refund guardrails,
                          graph orchestration, resilience ladder,
                          pgvector parity, memory ordering, realtime cost
 frontend/
