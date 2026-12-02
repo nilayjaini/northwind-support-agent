@@ -43,8 +43,9 @@ class AgentState(TypedDict, total=False):
     # --- Retrieval ---
     citations: list[Citation]
     max_score: float
-    grounded: bool
-    action_intent: bool                     # this turn is about the caller's account                          # cleared the confidence threshold?
+    grounded: bool                          # cleared the confidence threshold?
+    action_intent: bool                     # this turn is about the caller's account
+    continuation: bool                      # this turn answers a question we just asked
 
     # --- Orchestration ---
     # Control key: tool calls the model just requested, consumed by the tools node.

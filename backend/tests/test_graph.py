@@ -238,3 +238,79 @@ async def test_usage_and_cost_accumulate_across_turns(monkeypatch):
     assert usage["prompt_tokens"] == 250
     assert usage["completion_tokens"] == 30
     assert usage["cost_usd"] == pytest.approx(0.003)
+
+
+# --- Replying to our own question --------------------------------------------------
+# Found on the deployed service, not in a test: the agent asked an unknown caller for
+# their name and then escalated them for answering. The router grades each message as
+# if it arrived cold, and a reply is not a standalone request.
+
+def _asked(text: str) -> list[dict]:
+    """History ending in an assistant turn, plus the user's reply."""
+    return [{"role": "user", "content": "I was charged twice"},
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": "My name is Test Caller"}]
+
+
+def test_a_reply_to_our_request_for_details_is_a_continuation():
+    assert G.detect_continuation(
+        _asked("I couldn't find an account. What is your full name?")) is True
+
+
+@pytest.mark.parametrize("asked", [
+    "Could you give me your full name so I can register you?",
+    "What email address is the account under?",
+    "Can you confirm your verification token?",
+])
+def test_every_identifying_question_counts(asked):
+    assert G.detect_continuation(_asked(asked)) is True
+
+
+@pytest.mark.parametrize("asked", [
+    "Is there anything else I can help with?",
+    "Your refund has been issued. Anything else?",
+])
+def test_a_closing_pleasantry_is_not_a_continuation(asked):
+    """The narrow part. If "anything else?" counted, the next message would always
+    reach the agent and a genuinely out-of-scope question would stop escalating."""
+    assert G.detect_continuation(_asked(asked)) is False
+
+
+def test_a_statement_is_not_a_question():
+    assert G.detect_continuation(
+        _asked("Your account name is on file.")) is False
+
+
+def test_the_first_message_of_a_session_is_never_a_continuation():
+    assert G.detect_continuation([{"role": "user", "content": "hello"}]) is False
+    assert G.detect_continuation([]) is False
+
+
+def test_a_tool_call_turn_does_not_hide_the_question():
+    """Assistant turns that only carry tool calls have empty prose. Those must be
+    skipped, not treated as 'the last thing we said'."""
+    history = [{"role": "assistant", "content": "What is your full name?"},
+               {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+               {"role": "user", "content": "Test Caller"}]
+    assert G.detect_continuation(history) is True
+
+
+def test_a_continuation_reaches_the_agent_on_weak_retrieval():
+    """The routing consequence: this is the turn that was escalating in production."""
+    state = {"grounded": False, "max_score": 0.26,
+             "action_intent": False, "continuation": True}
+    assert G.route(state) == "agent"
+
+
+def test_out_of_scope_still_escalates_when_nothing_is_in_flight():
+    """The guard on the fix: it must not have opened the door to everything."""
+    state = {"grounded": False, "max_score": 0.1,
+             "action_intent": False, "continuation": False}
+    assert G.route(state) == "escalate"
+
+
+def test_a_security_escalation_outranks_a_continuation():
+    """Gate 1 is unconditional. Someone reporting a breach mid-flow still escalates."""
+    state = {"grounded": False, "action_intent": True, "continuation": True,
+             "escalation_kind": "security"}
+    assert G.route(state) == "escalate"

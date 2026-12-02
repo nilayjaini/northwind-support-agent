@@ -170,6 +170,38 @@ def detect_action_intent(message: str) -> bool:
     return bool(_ACTION_INTENT.search(message or ""))
 
 
+# A question we asked that was fishing for identifying information. Deliberately
+# narrow: "anything else I can help with?" must NOT match, or an out-of-scope question
+# asked straight after it would stop escalating.
+_ASKED_FOR_DETAILS = re.compile(
+    r"\b(name|e-?mail|address|verification token|token|account|reference|ticket)\b",
+    re.I)
+
+
+def detect_continuation(messages: list[dict]) -> bool:
+    """True when this turn is the answer to a question the agent just asked.
+
+    Found in production, and it broke the headline flow. An unknown caller gives their
+    email, `verify_identity` fails, the agent asks for their full name — and the reply
+    ("My name is Test Caller") carries no email and no billing word, so action intent
+    is false and the policy corpus has nothing like it. Retrieval scored 0.26, the
+    router escalated, and registration became unreachable in the one phrasing a real
+    caller would use. The agent asked a question and then refused to hear the answer.
+
+    The router grades each message as if it arrived cold. A reply is not a standalone
+    request and must not be graded as one, so look at what we last said: if we asked
+    for identifying details, whatever comes back is that answer.
+    """
+    for m in reversed(messages[:-1]):          # skip the current user turn
+        if m.get("role") != "assistant":
+            continue
+        text = m.get("content") or ""
+        if not isinstance(text, str) or not text.strip():
+            continue                            # tool-call turns carry no prose
+        return "?" in text and bool(_ASKED_FOR_DETAILS.search(text))
+    return False
+
+
 def _redact(messages: list[dict]) -> list[dict[str, str]]:
     """Truncated, serialisable copy of the prompt for the observability drawer.
     Previews only — we never ship a raw key or an unbounded context blob to the client."""
@@ -216,7 +248,10 @@ async def retrieve(state: AgentState) -> dict:
     # Safety routing is checked up front: a security report must escalate whether or
     # not the policy corpus happens to retrieve well for it.
     intent = detect_escalation_intent(state["user_message"])
-    intent_patch = {"action_intent": detect_action_intent(state["user_message"])}
+    intent_patch = {
+        "action_intent": detect_action_intent(state["user_message"]),
+        "continuation": detect_continuation(state.get("messages") or []),
+    }
     if intent:
         kind, reason, reply = intent
         intent_patch |= {"escalation_kind": kind, "escalation_reason": reason,
@@ -245,14 +280,21 @@ def route(state: AgentState) -> str:
        something I did not order" retrieves at 0.31, because the policy corpus has
        nothing about one specific customer's charges. An account request goes to the
        agent anyway — the tools enforce identity, tier, contract and amount rules on
-       their own, and _build_prompt tells the model not to state uncited policy. Only
-       a turn that is neither policy-grounded nor about the account is out of scope.
+       their own, and _build_prompt tells the model not to state uncited policy.
+    4. Weak retrieval, and the turn is the answer to a question we just asked. A reply
+       graded as if it arrived cold scores near zero — "My name is Test Caller" looks
+       like nothing in the policy corpus — so the agent asked for a name and then
+       escalated the caller for giving one. Found on the deployed service.
+
+    Only a turn that is none of these is genuinely out of scope.
     """
     if state.get("escalation_kind"):
         return "escalate"
     if state.get("grounded"):
         return "agent"
-    return "agent" if state.get("action_intent") else "escalate"
+    if state.get("action_intent") or state.get("continuation"):
+        return "agent"
+    return "escalate"
 
 
 async def escalate(state: AgentState) -> dict:

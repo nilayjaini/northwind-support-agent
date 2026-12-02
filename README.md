@@ -405,7 +405,7 @@ also documents one race it cannot fix on Postgres — see the docstring on
 `test_concurrent_registration_of_one_email_yields_one_account`, which names the
 insert-if-absent fix instead of leaving the gap implied.
 
-**Five bugs shipped here before these suites existed, and all five are now pinned:**
+**Six bugs shipped here before these suites existed, and all six are now pinned:**
 
 1. **`AgentState` did not declare `pending_tool_calls`.** LangGraph filters node output
    against the state schema and silently drops unknown keys, so the tools node received
@@ -449,14 +449,28 @@ insert-if-absent fix instead of leaving the gap implied.
    backend you add; asking the backend a question keeps one. And the most dangerous
    deploy setting is the one whose only failure mode is silence.*
 
+6. **The router graded a reply as if it arrived cold.** Caught on the deployed
+   service, minutes after it went live. An unknown caller gives their email,
+   `verify_identity` fails, the agent asks for their full name — and *"My name is Test
+   Caller"* carries no email and no billing word, so action intent is false and the
+   policy corpus has nothing resembling it. Retrieval scored 0.26 and the caller was
+   escalated **for answering the question the agent had just asked**, which made
+   registration unreachable in the one phrasing a real person would use. `route` now
+   also asks whether the turn answers a question we asked for identifying details.
+   Deliberately narrow — *"anything else I can help with?"* must not match, or an
+   out-of-scope question asked right after it would stop escalating.
+   *Lesson: per-message classification has no idea a conversation is in flight, and
+   the failure lands precisely on the users who are doing what they were told.*
+
 Consequently the stream→UI reduction lives in `lib/turn.ts` as a pure, tested unit
 rather than inline in a React hook, frame parsing lives in `lib/sse.ts`, the two vector
 backends are asserted to rank identically, and the two persistence backends are
 asserted to agree.
 
 Bugs 1, 2 and 4 were found by **running the real shipped client modules against a
-live backend**, and bug 5 by walking the deploy as if it were real rather than trusting
-that it would work (`scratchpad` harnesses driving `api.ts` / `turn.ts`), not by unit tests.
+live backend**, bug 5 by walking the deploy as if it were real rather than trusting that it
+would work, and bug 6 by running the headline flow against the deployed service
+before recording anything (`scratchpad` harnesses driving `api.ts` / `turn.ts`), not by unit tests.
 Unit tests pin a bug once you know it exists; they are not how you find out that the
 product refuses to serve a new customer.
 
